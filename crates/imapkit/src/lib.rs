@@ -20,7 +20,7 @@ pub use client::{Client, ClientError, CommandKind, Event, Mailbox, State, Transp
 pub use command::{Command, CommandError, CommandLine, Encoding, NonSync};
 pub use error::{Error, Oversize};
 pub use frame::{Frame, FrameEvent, Framer, Limits};
-pub use mailkit_core::LineError;
+pub use mxkit_core::LineError;
 pub use response::{
     Code, Data, Esearch, FetchItem, MailboxList, Response, Status, StatusLine, Tagged,
 };

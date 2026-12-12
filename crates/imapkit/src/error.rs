@@ -1,6 +1,6 @@
 use core::fmt;
 
-use mailkit_core::LineError;
+use mxkit_core::LineError;
 
 /// Which limit of [`Limits`](crate::Limits) was exceeded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

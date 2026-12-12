@@ -5,7 +5,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use mailkit_core::base64;
+use mxkit_core::base64;
 
 use crate::command::{Command, CommandError, Encoding, NonSync};
 use crate::error::Error;

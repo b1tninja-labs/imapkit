@@ -10,7 +10,7 @@ portfolio does not do.
 ## Shape
 
 One crate, `imapkit`, `no_std` + `alloc`, no `unsafe`, sans-I/O: octets in, octets and events out. The caller supplies
-sockets, TLS and time. `mailkit-core` supplies line framing and base64.
+sockets, TLS and time. `mxkit-core` supplies line framing and base64.
 
 | Layer | Module | Does |
 |---|---|---|
@@ -42,8 +42,8 @@ server advertising both until `ENABLE`. See [docs/rfc-map.md](docs/rfc-map.md).
 
 - IMAP URLs (RFC 5092).
 - Sockets, TLS, certificate checks, DNS service discovery: an I/O driver's work.
-- SASL mechanisms: `mailkit-sasl`.
-- Message and MIME parsing of fetched bodies: `mailkit-message`.
+- SASL mechanisms: `mxkit-sasl`.
+- Message and MIME parsing of fetched bodies: `mxkit-message`.
 - A mail store. The server side, if built, is protocol only.
 
 ## Ladder

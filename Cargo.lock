@@ -6,9 +6,9 @@ version = 4
 name = "imapkit"
 version = "0.1.0"
 dependencies = [
- "mailkit-core",
+ "mxkit-core",
 ]
 
 [[package]]
-name = "mailkit-core"
+name = "mxkit-core"
 version = "0.1.0"

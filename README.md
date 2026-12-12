@@ -40,5 +40,5 @@ loop {
     cargo test
     cargo doc --no-deps
 
-`mailkit` must be checked out beside this repository. Minimum supported Rust version: 1.85 (see `docs/msrv.md`).
+`mxkit` must be checked out beside this repository. Minimum supported Rust version: 1.85 (see `docs/msrv.md`).
 Contributing: `CONTRIBUTING.md`. Design: [PLAN.md](PLAN.md).

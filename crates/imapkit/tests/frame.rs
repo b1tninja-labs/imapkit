@@ -1,7 +1,7 @@
 //! Framing: lines, literals and limits (RFC 9051 sections 2.2 and 4.3, RFC 7888).
 
 use imapkit::{Command, CommandLine, Encoding, Error, FrameEvent, Framer, Limits, Oversize, Value};
-use mailkit_core::LineError;
+use mxkit_core::LineError;
 
 /// Push `input` in pieces of `step` octets and collect every event.
 fn run(mut framer: Framer, input: &[u8], step: usize) -> Result<Vec<FrameEvent>, Error> {

@@ -1,7 +1,7 @@
 # Instructions for coding agents
 
 `imapkit` is a Rust workspace (edition 2024, MSRV 1.85): a sans-I/O IMAP protocol library.
-Lines and base64 come from `../mailkit/crates/mailkit-core`; do not copy them here.
+Lines and base64 come from `../mxkit/crates/mxkit-core`; do not copy them here.
 `PLAN.md` is the design, `ROADMAP.md` the obligation matrix and the open owner decisions, `docs/rfc-map.md` the RFC
 spine. This file takes precedence over `D:\code\AGENTS.md` for work in this project.
 

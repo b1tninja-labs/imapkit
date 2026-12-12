@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::mem;
 
-use mailkit_core::{LineBuffer, LineError};
+use mxkit_core::{LineBuffer, LineError};
 
 use crate::error::{Error, Oversize};
 

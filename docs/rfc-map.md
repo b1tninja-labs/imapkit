@@ -24,7 +24,7 @@ client handles both (RFC 9051 appendices A and E):
 | 7888 | Non-synchronizing literals | Proposed Standard | obsoletes 2088 | none | `LITERAL+`, `LITERAL-`, the 4096-octet bound | M1 |
 | 4466 | Collected ABNF extensions | Proposed Standard | updated by 6237, 7377 | none; text not read | the shape of extended commands | M3 |
 | 4959 | SASL initial response | Proposed Standard | - | 1 verified (4052, editorial) | `AUTHENTICATE` with and without `SASL-IR` | M1 |
-| 4422 | SASL | Proposed Standard | obsoletes 2222 | none; text not read here | mechanisms live in `mailkit-sasl` | M2 |
+| 4422 | SASL | Proposed Standard | obsoletes 2222 | none; text not read here | mechanisms live in `mxkit-sasl` | M2 |
 | 8314 | Cleartext considered obsolete | Proposed Standard | updated by 8997 | 0 verified, 1 on file | implicit TLS on the imaps port; section 3.2 read | M1 |
 | 7817 | TLS server identity for email | Proposed Standard | - | none; text not read | the I/O driver's certificate check | driver |
 | 5530 | Response codes | Proposed Standard | - | 1 verified (6675, registry only) | codes, already listed in RFC 9051 section 7.1 | M1 |
@@ -64,6 +64,6 @@ client handles both (RFC 9051 appendices A and E):
 | 8474 | Object identifiers | Recommended by 9051 appendix F; revisit with client caching. |
 | 9394 | PARTIAL | Paging; revisit with large mailboxes. |
 | 6186 | SRV records for email | Service discovery belongs to the I/O layer. |
-| 7628 | OAuth SASL mechanisms | A mechanism, so `mailkit-sasl`'s. |
+| 7628 | OAuth SASL mechanisms | A mechanism, so `mxkit-sasl`'s. |
 
 Their status was checked with `rfc_info`; none of their text was read.

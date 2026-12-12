@@ -81,7 +81,7 @@ Mailbox names, the remaining base commands, typed message attributes and SASL.
 |---|---|---|---|
 | [open] | `imap.name.utf7`: Mailbox names are converted to and from modified UTF-7, refusing superfluous shifts and encoded ASCII. | RFC 9051 §A.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_name_utf7` |
 | [open] | `imap.enable.rev2`: The client sends ENABLE IMAP4rev2 when both revisions are advertised and then uses UTF-8 names. | RFC 9051 §6.3.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_enable_rev2` |
-| [open] | `imap.auth.sasl`: Mechanisms of mailkit-sasl drive AUTHENTICATE, the success data included. | RFC 9051 §6.2.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_auth_sasl` |
+| [open] | `imap.auth.sasl`: Mechanisms of mxkit-sasl drive AUTHENTICATE, the success data included. | RFC 9051 §6.2.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_auth_sasl` |
 | [open] | `imap.auth.sasl-layer`: A mechanism that negotiates a security layer is refused. | RFC 9051 §6.2.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_auth_sasl_layer` |
 | [open] | `imap.client.pipeline`: Several commands are in flight, and the ambiguous combinations are refused. | RFC 9051 §5.5 | `crates/imapkit/tests/roadmap_stubs.rs::imap_client_pipeline` |
 | [open] | `imap.command.list`: The client sends LIST with a reference and a pattern and collects the responses. | RFC 9051 §6.3.9 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_list` |
