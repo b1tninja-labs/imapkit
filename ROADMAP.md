@@ -1,0 +1,136 @@
+# imapkit roadmap
+
+The obligation matrix. A row is `[ok]` only when its test exists and runs; an `[open]` row has an ignored stub
+in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two against each other. Recorded
+2026-12-12.
+
+| Milestone | Content | Rows ok | Rows open |
+|---|---|---|---|
+| M1 | Wire grammar and client session | 50 | 0 |
+| M2 | Everyday mail against rev1 and rev2 servers | 0 | 16 |
+| M3 | Extensions | 0 | 10 |
+| M4 | Server side | 0 | 4 |
+
+## Order across the mail family
+
+The first use case is hosting an SMTP server (the owner, 2026-12-12). Further rows here start after the `smtpkit` server
+path is in place; the first milestone was built alongside it.
+
+## M1: Wire grammar and client session
+
+Frame, parse and write the protocol; drive a session from greeting to SELECT and LOGOUT.
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [ok] | `imap.frame.literal`: A command or response with literals is framed as one unit however the octets are split. | RFC 9051 §2.2 | `crates/imapkit/tests/frame.rs::literals_survive_any_split` |
+| [ok] | `imap.frame.continue`: A synchronizing literal in a command asks for a continuation before its octets are read. | RFC 9051 §7.6 | `crates/imapkit/tests/frame.rs::synchronizing_literals_ask_for_a_continuation` |
+| [ok] | `imap.frame.nonsync`: A non-synchronizing literal in a command is read without a continuation. | RFC 7888 §3 | `crates/imapkit/tests/frame.rs::non_synchronizing_literals_do_not_wait` |
+| [ok] | `imap.frame.server-nonsync`: A non-synchronizing literal from a server is refused. | RFC 9051 §4.3 | `crates/imapkit/tests/frame.rs::a_server_must_not_send_non_synchronizing_literals` |
+| [ok] | `imap.frame.status-text`: Status text that ends like a literal marker does not consume what follows. | RFC 9051 §9 | `crates/imapkit/tests/frame.rs::status_text_ending_in_a_brace_is_not_a_literal` |
+| [ok] | `imap.frame.nul`: NUL is refused in lines and in command literals other than literal8. | RFC 9051 §9 | `crates/imapkit/tests/frame.rs::binary_literals_may_hold_nul_and_others_in_commands_may_not` |
+| [ok] | `imap.frame.bare-newline`: A bare CR or LF in a line ends the stream with an error that stays. | RFC 9051 §2.2 | `crates/imapkit/tests/frame.rs::bare_cr_and_lf_are_refused_and_the_error_stays` |
+| [ok] | `imap.frame.limits`: Line, literal and whole-response sizes are limited, and an oversized literal is refused on announcement. | RFC 7888 §4 | `crates/imapkit/tests/frame.rs::line_literal_and_total_limits` |
+| [ok] | `imap.frame.no-prealloc`: An announced literal length allocates nothing until octets arrive. | RFC 9051 §4.3 | `crates/imapkit/tests/hostile.rs::an_announced_literal_is_not_allocated_up_front` |
+| [ok] | `imap.tree.limits`: List nesting and the number of values are limited, without recursion in the reader. | RFC 9051 §4.4 | `crates/imapkit/tests/response.rs::nesting_and_value_counts_are_bounded` |
+| [ok] | `imap.tree.malformed`: Responses outside the grammar are refused. | RFC 9051 §9 | `crates/imapkit/tests/response.rs::malformed_responses_are_refused` |
+| [ok] | `imap.hostile.garbage`: No input makes a framer, a parser or the client panic. | RFC 9051 §9 | `crates/imapkit/tests/hostile.rs::garbage_never_panics` |
+| [ok] | `imap.response.status`: OK, NO, BAD and BYE are read with their response codes, UID sets included. | RFC 9051 §7.1 | `crates/imapkit/tests/response.rs::status_responses_and_codes` |
+| [ok] | `imap.response.lenient`: Empty status text is accepted and a malformed known code is not believed. | RFC 9051 §7.1 | `crates/imapkit/tests/response.rs::status_text_may_be_empty_and_a_broken_code_is_not_believed` |
+| [ok] | `imap.response.mailbox-size`: CAPABILITY, FLAGS, EXISTS, EXPUNGE and the rev1 RECENT are typed. | RFC 9051 §7.4 | `crates/imapkit/tests/response.rs::capability_flags_and_counts` |
+| [ok] | `imap.response.list`: LIST and LSUB give attributes, delimiter, name and unread extended data; NIL as a name is a name. | RFC 9051 §7.3.1 | `crates/imapkit/tests/response.rs::list_responses` |
+| [ok] | `imap.response.search`: ESEARCH and the rev1 SEARCH are typed, with the MODSEQ suffix. | RFC 9051 §7.3.4 | `crates/imapkit/tests/response.rs::search_and_esearch` |
+| [ok] | `imap.response.fetch`: FETCH is read as named values, the section being part of the name. | RFC 9051 §7.5.2 | `crates/imapkit/tests/response.rs::fetch_is_a_tree` |
+| [ok] | `imap.response.abutting`: Adjacent lists without a space are read, as in addresses and multipart bodies. | RFC 9051 §9 | `crates/imapkit/tests/response.rs::envelope_and_bodystructure_lists_may_abut` |
+| [ok] | `imap.response.unknown`: Unknown untagged data is kept as a tree, and a continuation request is read. | RFC 9051 §7.6 | `crates/imapkit/tests/response.rs::unknown_data_is_kept_and_continuations_are_read` |
+| [ok] | `imap.command.strings`: A string argument is written as an atom or a quoted string with escapes. | RFC 9051 §4.3 | `crates/imapkit/tests/command.rs::strings_take_the_shortest_safe_form` |
+| [ok] | `imap.command.literal`: A value that cannot be quoted or is long is written as a literal. | RFC 7162 §4 | `crates/imapkit/tests/command.rs::eight_bit_and_long_values_become_literals` |
+| [ok] | `imap.command.nonsync`: Non-synchronizing literals are written only as far as the server allows. | RFC 7888 §5 | `crates/imapkit/tests/command.rs::non_synchronizing_literals_follow_the_server` |
+| [ok] | `imap.command.injection`: CR, LF and NUL in an argument, and bad atoms and tags, are refused before anything is written. | RFC 9051 §9 | `crates/imapkit/tests/command.rs::injection_is_refused_before_anything_is_written` |
+| [ok] | `imap.command.lists`: Parenthesized lists and sequence sets are written, and unbalanced lists refused. | RFC 9051 §4.4 | `crates/imapkit/tests/command.rs::lists_and_sequence_sets` |
+| [ok] | `imap.command.roundtrip`: Written strings are read back as the same octets. | RFC 9051 §4.3 | `crates/imapkit/tests/command.rs::what_is_written_reads_back_as_the_same_values` |
+| [ok] | `imap.command.strict`: A server's command reader holds spacing and atoms to the grammar. | RFC 9051 §2.2.2 | `crates/imapkit/tests/command.rs::a_server_holds_commands_to_the_grammar` |
+| [ok] | `imap.secret.debug`: No Debug output shows a credential. | RFC 9051 §11.7 | `crates/imapkit/tests/frame.rs::frame_debug_shows_no_content` |
+| [ok] | `imap.client.session`: A client goes from greeting through CAPABILITY, LOGIN and SELECT to LOGOUT on an RFC transcript. | RFC 3501 §8 | `crates/imapkit/tests/client.rs::login_select_logout_as_in_rfc_3501_section_8` |
+| [ok] | `imap.client.incremental`: A session fed one octet at a time reports the same events, literal included. | RFC 9051 §8 | `crates/imapkit/tests/client.rs::a_transcript_fed_one_octet_at_a_time` |
+| [ok] | `imap.client.greeting`: The first response must be an OK, PREAUTH or BYE greeting. | RFC 9051 §7.1 | `crates/imapkit/tests/client.rs::greetings` |
+| [ok] | `imap.client.tags`: A completion whose tag matches no command in progress ends the session. | RFC 9051 §2.2.2 | `crates/imapkit/tests/client.rs::completions_must_match_the_tag` |
+| [ok] | `imap.client.bye`: No completion after BYE brings the session back. | RFC 9051 §7.1.5 | `crates/imapkit/tests/client.rs::a_completion_after_bye_does_not_revive_the_session` |
+| [ok] | `imap.client.literal-wait`: The client sends a synchronizing literal only after the continuation request. | RFC 9051 §4.3 | `crates/imapkit/tests/client.rs::a_synchronizing_literal_waits_for_the_server` |
+| [ok] | `imap.client.literal-refused`: A literal the server rejects before the continuation is never sent. | RFC 9051 §2.2.1 | `crates/imapkit/tests/client.rs::a_refused_literal_is_never_sent` |
+| [ok] | `imap.client.literal-nonsync`: The client skips the wait only for LITERAL+, LITERAL- or a rev2-only server. | RFC 9051 §4.3 | `crates/imapkit/tests/client.rs::literal_minus_and_rev2_skip_the_wait` |
+| [ok] | `imap.tls.starttls`: After STARTTLS the client discards capabilities and asks again. | RFC 9051 §6.2.1 | `crates/imapkit/tests/client.rs::starttls_discards_what_clear_text_said` |
+| [ok] | `imap.tls.injection`: Clear text that follows the accepting reply ends the session. | RFC 9051 §6.2.1 | `crates/imapkit/tests/client.rs::clear_text_after_starttls_ends_the_session` |
+| [ok] | `imap.tls.starttls-state`: STARTTLS is sent only in clear text before authentication to a server that advertises it. | RFC 9051 §6.2.1 | `crates/imapkit/tests/client.rs::starttls_needs_clear_text_and_the_capability` |
+| [ok] | `imap.tls.preauth`: PREAUTH on an unprotected connection is refused unless the caller allows clear text. | RFC 9051 §7.1.4 | `crates/imapkit/tests/client.rs::preauth_in_clear_text_is_refused` |
+| [ok] | `imap.auth.login`: LOGIN is not sent against LOGINDISABLED, and a value with CRLF sends nothing. | RFC 9051 §6.2.3 | `crates/imapkit/tests/client.rs::login_disabled_and_injection_send_nothing` |
+| [ok] | `imap.auth.initial`: AUTHENTICATE carries the initial response when the server has SASL-IR or is rev2. | RFC 9051 §6.2.2 | `crates/imapkit/tests/client.rs::authenticate_with_an_initial_response` |
+| [ok] | `imap.auth.initial-held`: Without SASL-IR the initial response answers the server's empty challenge. | RFC 4959 §3 | `crates/imapkit/tests/client.rs::authenticate_without_sasl_ir_waits_for_the_challenge` |
+| [ok] | `imap.auth.exchange`: Challenges are handed to the caller, answers must be base64, and an exchange can be cancelled. | RFC 9051 §6.2.2 | `crates/imapkit/tests/client.rs::authenticate_challenges_and_cancel` |
+| [ok] | `imap.auth.refusals`: PLAIN and LOGIN are not sent in clear text, and bad initial responses send nothing. | RFC 9051 §6.2.2 | `crates/imapkit/tests/client.rs::authenticate_refuses_plaintext_mechanisms_and_bad_input` |
+| [ok] | `imap.auth.capabilities`: Capabilities after authentication are those the server sends then, or unknown. | RFC 9051 §7.2.2 | `crates/imapkit/tests/client.rs::capabilities_after_login_come_from_the_server` |
+| [ok] | `imap.select.state`: SELECT tracks the mailbox across CLOSED and EXPUNGE, and a failed SELECT leaves none selected. | RFC 9051 §6.3.2 | `crates/imapkit/tests/client.rs::select_again_and_failing_select` |
+| [ok] | `imap.select.names`: A non-ASCII name is sent only to a rev2-only server, and SELECT only after authentication. | RFC 9051 §5.1 | `crates/imapkit/tests/client.rs::select_names_follow_the_revision` |
+| [ok] | `imap.client.screen`: Data and codes that the state does not allow are ignored. | RFC 9051 §11.3 | `crates/imapkit/tests/client.rs::unsolicited_data_out_of_state_is_ignored` |
+| [ok] | `imap.client.dead`: A wire error ends the session for every later call. | RFC 9051 §2.2 | `crates/imapkit/tests/client.rs::a_wire_error_ends_the_session` |
+
+## M2: Everyday mail against rev1 and rev2 servers
+
+Mailbox names, the remaining base commands, typed message attributes and SASL.
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | `imap.name.utf7`: Mailbox names are converted to and from modified UTF-7, refusing superfluous shifts and encoded ASCII. | RFC 9051 §A.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_name_utf7` |
+| [open] | `imap.enable.rev2`: The client sends ENABLE IMAP4rev2 when both revisions are advertised and then uses UTF-8 names. | RFC 9051 §6.3.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_enable_rev2` |
+| [open] | `imap.auth.sasl`: Mechanisms of mailkit-sasl drive AUTHENTICATE, the success data included. | RFC 9051 §6.2.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_auth_sasl` |
+| [open] | `imap.auth.sasl-layer`: A mechanism that negotiates a security layer is refused. | RFC 9051 §6.2.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_auth_sasl_layer` |
+| [open] | `imap.client.pipeline`: Several commands are in flight, and the ambiguous combinations are refused. | RFC 9051 §5.5 | `crates/imapkit/tests/roadmap_stubs.rs::imap_client_pipeline` |
+| [open] | `imap.command.list`: The client sends LIST with a reference and a pattern and collects the responses. | RFC 9051 §6.3.9 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_list` |
+| [open] | `imap.command.status`: The client sends STATUS and types its answer. | RFC 9051 §6.3.11 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_status` |
+| [open] | `imap.command.fetch`: The client writes FETCH and UID FETCH with sections and partial ranges. | RFC 9051 §6.4.5 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_fetch` |
+| [open] | `imap.command.uid`: The client writes the UID forms of the message commands. | RFC 9051 §6.4.9 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_uid` |
+| [open] | `imap.command.search`: The client writes SEARCH keys with a charset. | RFC 9051 §6.4.4 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_search` |
+| [open] | `imap.command.close`: CLOSE, UNSELECT, EXAMINE and EXPUNGE move the session state as the RFC says. | RFC 9051 §6.4.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_close` |
+| [open] | `imap.command.append`: APPEND streams a message as a literal and reads APPENDUID. | RFC 9051 §6.3.12 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_append` |
+| [open] | `imap.response.envelope`: ENVELOPE and address lists are typed, groups included. | RFC 9051 §7.5.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_response_envelope` |
+| [open] | `imap.response.bodystructure`: BODY and BODYSTRUCTURE are typed, tolerating unknown extension data. | RFC 9051 §7.5.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_response_bodystructure` |
+| [open] | `imap.response.binary`: BINARY, BINARY.SIZE and literal8 results are typed. | RFC 9051 §7.5.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_response_binary` |
+| [open] | `imap.frame.stream`: A large literal is delivered in pieces without holding it whole. | RFC 9051 §4.3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_frame_stream` |
+
+## M3: Extensions
+
+What servers commonly advertise beyond the base protocol.
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | `imap.ext.idle`: IDLE delivers updates until DONE, and the caller is told to renew it. | RFC 9051 §6.3.13 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_idle` |
+| [open] | `imap.ext.namespace`: NAMESPACE is sent and its three lists typed. | RFC 2342 §5 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_namespace` |
+| [open] | `imap.ext.uidplus`: UID EXPUNGE is sent only when UIDPLUS or rev2 is advertised. | RFC 4315 §3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_uidplus` |
+| [open] | `imap.ext.move`: MOVE is sent when advertised, with its untagged COPYUID and EXPUNGE responses. | RFC 6851 §3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_move` |
+| [open] | `imap.ext.condstore`: CONDSTORE reports HIGHESTMODSEQ and MODSEQ and writes UNCHANGEDSINCE and CHANGEDSINCE. | RFC 7162 §3.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_condstore` |
+| [open] | `imap.ext.qresync`: QRESYNC resynchronizes with VANISHED after ENABLE. | RFC 7162 §3.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_qresync` |
+| [open] | `imap.ext.id`: ID sends and reads field lists within the limits of the RFC. | RFC 2971 §3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_id` |
+| [open] | `imap.ext.list-extended`: Extended LIST selection and return options are written only when advertised. | RFC 5258 §3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_list_extended` |
+| [open] | `imap.ext.special-use`: Special-use attributes are recognised on LIST. | RFC 6154 §2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_special_use` |
+| [open] | `imap.ext.compress`: After COMPRESS succeeds the driver is told to compress, and no command crosses the switch. | RFC 4978 §3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_compress` |
+
+## M4: Server side
+
+The same grammar from the other end.
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [open] | `imap.server.write`: Typed responses are written with CR and LF refused in every text. | RFC 9051 §7.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_server_write` |
+| [open] | `imap.server.session`: A server state machine accepts each command only in its states. | RFC 9051 §6.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_server_session` |
+| [open] | `imap.server.starttls`: A server discards or fails on data pipelined behind STARTTLS. | RFC 9051 §6.2.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_server_starttls` |
+| [open] | `imap.server.literal-reject`: An oversized synchronizing literal is answered with BAD and the session continues. | RFC 7888 §4 | `crates/imapkit/tests/roadmap_stubs.rs::imap_server_literal_reject` |
+
+## Open owner decisions
+
+- **D1. `IMAP4rev1` support.** A client that only spoke rev2 would fail against servers that advertise only rev1.
+  Recommendation: keep both in the client for good, and write a future server as rev2 that also advertises rev1.
+- **D2. `LOGIN` and `PLAIN` in clear text.** Refused unless `allow_cleartext` is called, which also admits a
+  `PREAUTH` greeting. Recommendation: keep one explicit switch; do not add a per-command override.
+- **D3. Response size defaults.** 1 MiB lines, 32 MiB literals, 64 MiB per response. A client that downloads
+  large messages whole needs more. Recommendation: keep the defaults and do `imap.frame.stream` in M2 so that
+  large bodies are fetched in pieces rather than raising them.
+- **D4. Server scope.** Recommendation: leave M4 until something in the portfolio needs an IMAP server.
