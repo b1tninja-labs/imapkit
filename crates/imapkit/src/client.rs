@@ -501,7 +501,7 @@ impl Client {
     /// [`ClientError`]; the session is over afterwards.
     pub fn poll(&mut self) -> Result<Option<Event>, ClientError> {
         self.alive()?;
-        while !self.tls_pending && self.compression != Compression::Switching {
+        while !self.tls_pending {
             if let Some(tag) = self.announce_upload() {
                 return Ok(Some(Event::AppendReady { tag }));
             }
