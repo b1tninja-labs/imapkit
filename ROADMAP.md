@@ -7,7 +7,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | Milestone | Content | Rows ok | Rows open |
 |---|---|---|---|
 | M1 | Wire grammar and client session | 50 | 0 |
-| M2 | Everyday mail against rev1 and rev2 servers | 0 | 16 |
+| M2 | Everyday mail against rev1 and rev2 servers | 1 | 15 |
 | M3 | Extensions | 0 | 10 |
 | M4 | Server side | 0 | 4 |
 
@@ -79,7 +79,7 @@ Mailbox names, the remaining base commands, typed message attributes and SASL.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
-| [open] | `imap.name.utf7`: Mailbox names are converted to and from modified UTF-7, refusing superfluous shifts and encoded ASCII. | RFC 9051 §A.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_name_utf7` |
+| [ok] | `imap.name.utf7`: Mailbox names are converted to and from modified UTF-7, refusing superfluous shifts and encoded ASCII. | RFC 9051 §A.1 | `crates/imapkit/tests/name.rs::modified_utf7_is_converted_both_ways_and_only_in_its_canonical_form` |
 | [open] | `imap.enable.rev2`: The client sends ENABLE IMAP4rev2 when both revisions are advertised and then uses UTF-8 names. | RFC 9051 §6.3.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_enable_rev2` |
 | [open] | `imap.auth.sasl`: Mechanisms of mxkit-sasl drive AUTHENTICATE, the success data included. | RFC 9051 §6.2.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_auth_sasl` |
 | [open] | `imap.auth.sasl-layer`: A mechanism that negotiates a security layer is refused. | RFC 9051 §6.2.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_auth_sasl_layer` |

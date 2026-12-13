@@ -1,12 +1,6 @@
 //! One ignored stub for every open row of `ROADMAP.md`.
 
 #[test]
-#[ignore = "imap.name.utf7"]
-fn imap_name_utf7() {
-    unimplemented!();
-}
-
-#[test]
 #[ignore = "imap.enable.rev2"]
 fn imap_enable_rev2() {
     unimplemented!();
