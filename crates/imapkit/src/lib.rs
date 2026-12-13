@@ -20,6 +20,7 @@ mod frame;
 mod message;
 mod response;
 mod search;
+mod server;
 mod utf7;
 mod value;
 mod write;
@@ -46,6 +47,7 @@ pub use response::{
     Response, SpecialUse, Status, StatusLine, Tagged,
 };
 pub use search::{Date, DateTime, SearchKey};
+pub use server::{AuthData, Server, ServerConfig, ServerError, ServerEvent};
 pub use utf7::{NameError, decode_mailbox_name, encode_mailbox_name};
 pub use value::Value;
 pub use write::ResponseError;

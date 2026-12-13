@@ -13,7 +13,7 @@ use core::time::Duration;
 
 mod collect;
 mod commands;
-mod sasl;
+pub(crate) mod sasl;
 
 pub use collect::{Reply, SearchResult};
 pub use commands::{
@@ -521,7 +521,8 @@ impl Client {
                 Ok(Some(FrameEvent::LiteralData(data))) => {
                     Ok(self.mailbox_open().then_some(Event::LiteralData(data)))
                 }
-                Ok(Some(FrameEvent::Continue) | None) => break,
+                // A reader of responses reports neither of the first two.
+                Ok(Some(FrameEvent::Continue | FrameEvent::Refused { .. }) | None) => break,
                 Err(e) => Err(e.into()),
             };
             match step {

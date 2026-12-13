@@ -1,0 +1,647 @@
+//! The server end of a session, driven by octets in memory.
+
+use imapkit::{
+    Code, Data, Error, Limits, Oversize, Server, ServerConfig, ServerError, ServerEvent, State,
+    Status, Transport, Value,
+};
+
+/// A server and its greeting.
+fn server(transport: Transport, config: ServerConfig) -> (Server, String) {
+    let mut server = Server::new(transport, config, Limits::default()).unwrap();
+    let greeting = sent(&mut server);
+    (server, greeting)
+}
+
+fn config(capabilities: &[&str]) -> ServerConfig {
+    ServerConfig {
+        capabilities: capabilities.iter().map(|&c| c.into()).collect(),
+        ..ServerConfig::default()
+    }
+}
+
+fn sent(server: &mut Server) -> String {
+    String::from_utf8(server.take_output()).unwrap()
+}
+
+/// Deliver `client` and take every event it causes. Stops at a command, as a server does.
+fn feed(server: &mut Server, client: &str) -> Vec<ServerEvent> {
+    server.receive(client.as_bytes()).unwrap();
+    events(server)
+}
+
+fn events(server: &mut Server) -> Vec<ServerEvent> {
+    std::iter::from_fn(|| server.poll().unwrap()).collect()
+}
+
+/// The one command that `client` delivers.
+fn command(server: &mut Server, client: &str) -> (String, usize) {
+    match &feed(server, client)[..] {
+        [ServerEvent::Command(c)] => (c.name.clone(), c.arguments.len()),
+        other => panic!("{client:?}: {other:?}"),
+    }
+}
+
+fn ok(server: &mut Server) {
+    server.complete(Status::Ok, None, "done").unwrap();
+}
+
+fn in_state(state: State) -> Server {
+    let mut config = config(&["AUTH=PLAIN", "ID"]);
+    config.allow_cleartext_auth = true;
+    config.preauth = state != State::NotAuthenticated;
+    let (mut server, _) = server(Transport::Cleartext, config);
+    if state == State::Selected {
+        command(&mut server, "s SELECT INBOX\r\n");
+        ok(&mut server);
+        sent(&mut server);
+    }
+    assert_eq!(server.state(), state);
+    server
+}
+
+#[test]
+fn each_command_is_accepted_only_in_its_states() {
+    use State::{Authenticated as Auth, NotAuthenticated as Not, Selected as Sel};
+    // RFC 9051 section 6: any state, not authenticated, authenticated or selected, and selected only.
+    let logged_in: &[State] = &[Auth, Sel];
+    let selected: &[State] = &[Sel];
+    let table: &[(&str, &[State])] = &[
+        ("NOOP", &[Not, Auth, Sel]),
+        ("CAPABILITY", &[Not, Auth, Sel]),
+        ("ID NIL", &[Not, Auth, Sel]),
+        ("LOGIN a b", &[Not]),
+        ("AUTHENTICATE PLAIN", &[Not]),
+        ("ENABLE IMAP4rev2", &[Auth]),
+        ("SELECT INBOX", logged_in),
+        ("EXAMINE INBOX", logged_in),
+        ("CREATE x", logged_in),
+        ("DELETE x", logged_in),
+        ("RENAME x y", logged_in),
+        ("SUBSCRIBE x", logged_in),
+        ("UNSUBSCRIBE x", logged_in),
+        ("LIST \"\" *", logged_in),
+        ("LSUB \"\" *", logged_in),
+        ("NAMESPACE", logged_in),
+        ("STATUS x (MESSAGES)", logged_in),
+        ("APPEND x {1+}\r\na", logged_in),
+        ("IDLE", logged_in),
+        ("CLOSE", selected),
+        ("UNSELECT", selected),
+        ("EXPUNGE", selected),
+        ("CHECK", selected),
+        ("SEARCH ALL", selected),
+        ("FETCH 1 FLAGS", selected),
+        ("STORE 1 +FLAGS (\\Seen)", selected),
+        ("COPY 1 x", selected),
+        ("MOVE 1 x", selected),
+        ("UID FETCH 1 FLAGS", selected),
+        ("uid expunge 1", selected),
+    ];
+    for (line, states) in table {
+        for state in [Not, Auth, Sel] {
+            let mut server = in_state(state);
+            let events = feed(&mut server, &format!("t {line}\r\n"));
+            let answer = sent(&mut server);
+            let at = format!("{line} in {state:?}: {events:?} {answer:?}");
+            let refused = answer.contains("t BAD ");
+            assert_eq!(refused, !states.contains(&state), "{at}");
+            assert!(!refused || events.is_empty(), "{at}");
+            assert!(
+                refused || !events.is_empty() || answer.contains("t OK "),
+                "{at}"
+            );
+        }
+    }
+    // STARTTLS belongs to the clear-text, not yet authenticated connection that offers it.
+    for (transport, preauth, offered, accepted) in [
+        (Transport::Cleartext, false, true, true),
+        (Transport::Cleartext, false, false, false),
+        (Transport::Cleartext, true, true, false),
+        (Transport::Tls, false, true, false),
+    ] {
+        let config = ServerConfig {
+            starttls: offered,
+            preauth,
+            ..ServerConfig::default()
+        };
+        let (mut server, _) = server(transport, config);
+        let events = feed(&mut server, "t STARTTLS\r\n");
+        assert_eq!(events == [ServerEvent::StartTls], accepted);
+        assert_eq!(sent(&mut server).contains("t BAD "), !accepted);
+    }
+    // What is not a command, and arguments where none are taken.
+    for bad in [
+        "t XYZZY",
+        "t ID NIL",
+        "t NOOP now",
+        "t CLOSE now",
+        "t UID CLOSE",
+        "t UID",
+        "t AUTHENTICATE",
+        "t LIST  x",
+        "t LOGIN \"a b",
+        "t",
+        "",
+        "+ NOOP",
+        "(t) NOOP",
+    ] {
+        let mut server = in_state(Sel);
+        if bad == "t ID NIL" {
+            // ID is a command only where it was announced.
+            server = {
+                let preauth = ServerConfig {
+                    preauth: true,
+                    ..ServerConfig::default()
+                };
+                self::server(Transport::Tls, preauth).0
+            };
+        }
+        assert_eq!(feed(&mut server, &format!("{bad}\r\n")), [], "{bad:?}");
+        let answer = sent(&mut server);
+        assert!(
+            answer.starts_with("t BAD ") || answer.starts_with("* BAD "),
+            "{bad:?}: {answer:?}"
+        );
+        // The session goes on.
+        assert_eq!(command(&mut server, "u NOOP\r\n").0, "NOOP");
+    }
+}
+
+#[test]
+fn completions_move_the_state_and_one_command_is_taken_at_a_time() {
+    let mut config = config(&["SASL-IR", "AUTH=PLAIN", "AUTH=SCRAM-SHA-256"]);
+    config.starttls = true;
+    let (mut server, greeting) = server(Transport::Tls, config);
+    assert_eq!(
+        greeting,
+        "* OK [CAPABILITY IMAP4rev2 IMAP4rev1 SASL-IR AUTH=PLAIN AUTH=SCRAM-SHA-256] ready\r\n"
+    );
+    assert_eq!(server.state(), State::NotAuthenticated);
+    assert!(server.complete(Status::Ok, None, "x").is_err());
+
+    // Two at once: the second waits for the first to be answered.
+    assert_eq!(
+        command(&mut server, "a LOGIN u p\r\nb SELECT INBOX\r\n").0,
+        "LOGIN"
+    );
+    assert_eq!(events(&mut server), []);
+    assert_eq!(sent(&mut server), "");
+    server.complete(Status::No, None, "wrong").unwrap();
+    assert_eq!(sent(&mut server), "a NO wrong\r\n");
+    assert_eq!(server.state(), State::NotAuthenticated);
+    assert_eq!(events(&mut server), []);
+    assert_eq!(sent(&mut server), "b BAD not allowed in this state\r\n");
+
+    command(&mut server, "c LOGIN u p\r\n");
+    // A completion that cannot be written leaves the command open.
+    assert!(matches!(
+        server.complete(Status::Ok, None, "a\r\nb"),
+        Err(ServerError::Response(_))
+    ));
+    assert!(server.complete(Status::Bye, None, "x").is_err());
+    assert_eq!(sent(&mut server), "");
+    ok(&mut server);
+    assert_eq!(server.state(), State::Authenticated);
+    sent(&mut server);
+
+    command(&mut server, "d SELECT INBOX\r\n");
+    server.send(&Data::Exists(3)).unwrap();
+    server
+        .complete(Status::Ok, Some(Code::ReadWrite), "selected")
+        .unwrap();
+    assert_eq!(
+        sent(&mut server),
+        "* 3 EXISTS\r\nd OK [READ-WRITE] selected\r\n"
+    );
+    assert_eq!(server.state(), State::Selected);
+    // A second SELECT closes the first mailbox, whether or not it succeeds.
+    command(&mut server, "e SELECT other\r\n");
+    assert_eq!(
+        sent(&mut server),
+        "* OK [CLOSED] previous mailbox closed\r\n"
+    );
+    server
+        .complete(Status::No, None, "no such mailbox")
+        .unwrap();
+    assert_eq!(server.state(), State::Authenticated);
+    command(&mut server, "f EXAMINE INBOX\r\n");
+    ok(&mut server);
+    assert_eq!(server.state(), State::Selected);
+    for leave in ["g CLOSE\r\n", "i UNSELECT\r\n"] {
+        command(&mut server, leave);
+        ok(&mut server);
+        assert_eq!(server.state(), State::Authenticated);
+        command(&mut server, "h SELECT INBOX\r\n");
+        ok(&mut server);
+    }
+    sent(&mut server);
+
+    assert_eq!(feed(&mut server, "z LOGOUT\r\n"), [ServerEvent::Logout]);
+    assert_eq!(
+        sent(&mut server),
+        "* BYE logging out\r\nz OK LOGOUT completed\r\n"
+    );
+    assert_eq!(server.state(), State::Logout);
+    assert_eq!(server.receive(b"y NOOP\r\n"), Err(ServerError::Closed));
+    assert_eq!(server.send(&Data::Exists(1)), Err(ServerError::Closed));
+    assert_eq!(
+        server.complete(Status::Ok, None, "x"),
+        Err(ServerError::Closed)
+    );
+    assert_eq!(server.bye("x"), Err(ServerError::Closed));
+}
+
+#[test]
+fn expunge_is_sent_only_while_a_command_allows_it() {
+    let mut server = in_state(State::Selected);
+    let expunge = Data::Expunge(1);
+    let vanished = |earlier| Data::Vanished {
+        earlier,
+        uids: vec![(1, 2)],
+    };
+    // RFC 9051 section 7.5.1: not without a command in progress.
+    assert!(matches!(server.send(&expunge), Err(ServerError::State(_))));
+    assert!(matches!(
+        server.send(&vanished(false)),
+        Err(ServerError::State(_))
+    ));
+    for (line, allowed) in [
+        ("a FETCH 1 FLAGS", false),
+        ("a STORE 1 +FLAGS (\\Seen)", false),
+        ("a SEARCH ALL", false),
+        ("a UID FETCH 1 FLAGS", true),
+        ("a NOOP", true),
+    ] {
+        command(&mut server, &format!("{line}\r\n"));
+        assert_eq!(server.send(&expunge).is_ok(), allowed, "{line}");
+        assert_eq!(server.send(&vanished(false)).is_ok(), allowed, "{line}");
+        server.send(&vanished(true)).unwrap();
+        ok(&mut server);
+    }
+    assert_eq!(feed(&mut server, "b IDLE\r\n"), [ServerEvent::Idle]);
+    sent(&mut server);
+    server.send(&expunge).unwrap();
+    assert_eq!(feed(&mut server, "done\r\n"), [ServerEvent::IdleDone]);
+    assert_eq!(sent(&mut server), "* 1 EXPUNGE\r\nb OK IDLE terminated\r\n");
+    assert_eq!(feed(&mut server, "c IDLE\r\n"), [ServerEvent::Idle]);
+    sent(&mut server);
+    assert_eq!(feed(&mut server, "d NOOP\r\n"), [ServerEvent::IdleDone]);
+    assert_eq!(sent(&mut server), "c BAD expected DONE\r\n");
+    for status in [Status::Bye, Status::PreAuth] {
+        let line = imapkit::StatusLine {
+            status,
+            code: None,
+            text: "x".into(),
+        };
+        assert!(server.send(&Data::Status(line)).is_err());
+    }
+}
+
+#[test]
+fn authenticate_exchanges_challenges_and_shows_no_secret() {
+    let (mut server, _) = server(Transport::Tls, config(&["AUTH=PLAIN"]));
+    let (name, arguments) = command(&mut server, "a AUTHENTICATE PLAIN\r\n");
+    assert_eq!((name.as_str(), arguments), ("AUTHENTICATE", 1));
+    server.challenge(b"").unwrap();
+    assert_eq!(sent(&mut server), "+ \r\n");
+    assert!(server.challenge(b"again").is_err());
+    assert!(server.complete(Status::Ok, None, "early").is_err());
+    // Not read as a command, whatever it looks like.
+    let events = feed(&mut server, "AHVzZXIAc2VjcmV0\r\n");
+    let [ServerEvent::AuthResponse(data)] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(data.as_bytes(), b"\0user\0secret");
+    let shown = format!("{events:?} {server:?}");
+    assert!(
+        !shown.contains("secret") && !shown.contains("AHVz"),
+        "{shown}"
+    );
+    ok(&mut server);
+    assert_eq!(server.state(), State::Authenticated);
+    assert_eq!(sent(&mut server), "a OK done\r\n");
+
+    for (answer, text) in [
+        ("*", "AUTHENTICATE cancelled"),
+        ("{3}", "not base64"),
+        ("abc", "not base64"),
+    ] {
+        let (mut server, _) = self::server(Transport::Tls, config(&["AUTH=PLAIN"]));
+        command(&mut server, "a AUTHENTICATE PLAIN\r\n");
+        server.challenge(b"x").unwrap();
+        assert_eq!(sent(&mut server), "+ eA==\r\n");
+        let events = feed(&mut server, &format!("{answer}\r\n"));
+        assert_eq!(events, [ServerEvent::AuthCancelled]);
+        assert_eq!(sent(&mut server), format!("a BAD {text}\r\n"));
+        assert!(server.complete(Status::Ok, None, "x").is_err());
+        assert_eq!(server.state(), State::NotAuthenticated);
+    }
+    // A command other than AUTHENTICATE is not challenged.
+    let mut server = in_state(State::NotAuthenticated);
+    command(&mut server, "a LOGIN u p\r\n");
+    assert!(server.challenge(b"x").is_err());
+}
+
+#[test]
+fn passwords_are_not_taken_in_clear() {
+    let mut config = config(&["AUTH=PLAIN", "AUTH=SCRAM-SHA-256", "auth=xoauth2"]);
+    config.starttls = true;
+    let (mut server, greeting) = server(Transport::Cleartext, config);
+    assert_eq!(
+        greeting,
+        "* OK [CAPABILITY IMAP4rev2 IMAP4rev1 AUTH=SCRAM-SHA-256 STARTTLS LOGINDISABLED] ready\r\n"
+    );
+    // Refused before the continuation request, so the password is never asked for.
+    assert_eq!(feed(&mut server, "a LOGIN user {6}\r\n"), []);
+    assert_eq!(
+        sent(&mut server),
+        "a NO [PRIVACYREQUIRED] TLS is required\r\n"
+    );
+    for line in [
+        "b LOGIN user secret",
+        "c AUTHENTICATE PLAIN AHVzZXIAc2VjcmV0",
+        "d AUTHENTICATE xoauth2",
+    ] {
+        assert_eq!(feed(&mut server, &format!("{line}\r\n")), [], "{line}");
+        let answer = sent(&mut server);
+        assert!(answer.contains(" NO [PRIVACYREQUIRED] "), "{answer}");
+        assert!(!answer.contains("secret"));
+    }
+    assert_eq!(feed(&mut server, "e AUTHENTICATE CRAM-MD5\r\n"), []);
+    assert_eq!(sent(&mut server), "e NO unsupported mechanism\r\n");
+    command(&mut server, "f AUTHENTICATE SCRAM-SHA-256\r\n");
+}
+
+#[test]
+fn what_is_piped_behind_starttls_is_thrown_away() {
+    let config = ServerConfig {
+        starttls: true,
+        ..ServerConfig::default()
+    };
+    let (mut server, _) = server(Transport::Cleartext, config.clone());
+    // RFC 9051 section 6.2.1: a command slipped in behind STARTTLS must not run, neither now nor under TLS.
+    let got = feed(
+        &mut server,
+        "a STARTTLS\r\nb LOGIN user secret\r\nc LOGOUT\r\nd NOOP",
+    );
+    assert_eq!(got, [ServerEvent::StartTls]);
+    assert_eq!(sent(&mut server), "a OK begin TLS negotiation now\r\n");
+    assert!(server.send(&Data::Exists(1)).is_err());
+    server.tls_established().unwrap();
+    assert!(server.tls_established().is_err());
+    assert_eq!(events(&mut server), []);
+    assert_eq!(sent(&mut server), "");
+    // The partial line is gone too, and the capabilities are those of TLS.
+    assert_eq!(feed(&mut server, "e CAPABILITY\r\n"), []);
+    assert_eq!(
+        sent(&mut server),
+        "* CAPABILITY IMAP4rev2 IMAP4rev1\r\ne OK CAPABILITY completed\r\n"
+    );
+    assert_eq!(command(&mut server, "f LOGIN user secret\r\n").0, "LOGIN");
+
+    // Octets given to the session before TLS is up end it.
+    let (mut server, _) = self::server(Transport::Cleartext, config);
+    assert_eq!(feed(&mut server, "a STARTTLS\r\n"), [ServerEvent::StartTls]);
+    server.receive(b"").unwrap();
+    assert_eq!(
+        server.receive(b"b NOOP\r\n"),
+        Err(ServerError::PlaintextAfterStartTls)
+    );
+    assert_eq!(server.state(), State::Logout);
+}
+
+#[test]
+fn an_oversized_synchronizing_literal_is_answered_bad_and_the_session_continues() {
+    let mut server = in_state(State::NotAuthenticated);
+    // Before authentication 8 KiB, whatever the other limits are.
+    for line in [
+        "a LOGIN user {8193}",
+        "a LOGIN {1}\r\nx {999999999}",
+        "a LOGIN user {99999999999999999999999999}",
+        "a LOGIN user ~{8193}",
+    ] {
+        assert_eq!(feed(&mut server, &format!("{line}\r\n")), [], "{line}");
+        let answer = sent(&mut server);
+        assert!(
+            answer.ends_with("a BAD literal too large\r\n"),
+            "{line}: {answer:?}"
+        );
+        // Nothing of the refused command remains.
+        assert_eq!(feed(&mut server, "b NOOP\r\n"), []);
+        assert_eq!(sent(&mut server), "b OK NOOP completed\r\n");
+    }
+    assert_eq!(feed(&mut server, "c LOGIN user {8192}\r\n"), []);
+    assert_eq!(sent(&mut server), "+ Ready\r\n");
+    assert_eq!(
+        command(&mut server, &format!("{}\r\n", "p".repeat(8192))),
+        ("LOGIN".into(), 2)
+    );
+    ok(&mut server);
+    sent(&mut server);
+    // Once authenticated the configured limits apply.
+    assert_eq!(feed(&mut server, "d APPEND x {100000}\r\n"), []);
+    assert_eq!(sent(&mut server), "+ Ready\r\n");
+
+    // The other limits refuse the same way.
+    let limits = Limits {
+        literal: 100,
+        total: 150,
+        nodes: 2,
+        ..Limits::default()
+    };
+    let config = ServerConfig {
+        preauth: true,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::new(Transport::Tls, config, limits).unwrap();
+    sent(&mut server);
+    for lines in [
+        "a APPEND x {101}",
+        "a RENAME {90}\r\nLONG {90}",
+        "a RENAME {1}\r\na {1}\r\nb {1}",
+    ] {
+        let lines = lines.replace("LONG", &"m".repeat(90));
+        feed(&mut server, &format!("{lines}\r\n"));
+        assert!(
+            sent(&mut server).ends_with("a BAD literal too large\r\n"),
+            "{lines}"
+        );
+        assert_eq!(command(&mut server, "b NOOP\r\n").0, "NOOP");
+        ok(&mut server);
+        sent(&mut server);
+    }
+}
+
+#[test]
+fn a_refused_command_gets_no_continuation_and_leaves_nothing_behind() {
+    let mut server = in_state(State::Authenticated);
+    for (line, answer) in [
+        ("a FETCH {3}", "a BAD not allowed in this state\r\n"),
+        ("a XYZZY {3}", "a BAD unknown command\r\n"),
+        ("a* APPEND {3}", "* BAD bad tag\r\n"),
+    ] {
+        assert_eq!(feed(&mut server, &format!("{line}\r\n")), []);
+        assert_eq!(sent(&mut server), answer);
+        assert_eq!(command(&mut server, "b NOOP\r\n"), ("NOOP".into(), 0));
+        ok(&mut server);
+        sent(&mut server);
+    }
+    // One that is allowed is asked for, and its content may hold anything but NUL.
+    assert_eq!(feed(&mut server, "c APPEND x {15}\r\n"), []);
+    assert_eq!(sent(&mut server), "+ Ready\r\n");
+    let events = feed(&mut server, "z LOGOUT\r\n{9}\r\n\r\n");
+    let [ServerEvent::Command(append)] = &events[..] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        append.arguments[1],
+        Value::Literal {
+            data: b"z LOGOUT\r\n{9}\r\n".to_vec(),
+            binary: false
+        }
+    );
+}
+
+#[test]
+fn what_cannot_be_skipped_ends_the_session_with_bye() {
+    let small = Limits {
+        line: 64,
+        literal: 64,
+        total: 128,
+        ..Limits::default()
+    };
+    for (client, error) in [
+        // A non-synchronizing literal is on its way already.
+        (
+            "a LOGIN user {65+}\r\n".to_string(),
+            Error::TooLarge(Oversize::Literal),
+        ),
+        (
+            "a".repeat(65),
+            Error::Line(imapkit::LineError::TooLong { limit: 64 }),
+        ),
+        (
+            "a NOOP\n".to_string(),
+            Error::Line(imapkit::LineError::BareLf),
+        ),
+    ] {
+        let config = ServerConfig {
+            allow_cleartext_auth: true,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::new(Transport::Cleartext, config, small).unwrap();
+        sent(&mut server);
+        server.receive(client.as_bytes()).unwrap();
+        assert_eq!(server.poll(), Err(ServerError::Wire(error)), "{client:?}");
+        assert!(sent(&mut server).starts_with("* BYE "));
+        assert_eq!(server.state(), State::Logout);
+        assert_eq!(server.poll(), Ok(None));
+    }
+    // A client that runs ahead of the answers is not buffered without end.
+    let mut server = Server::new(Transport::Tls, ServerConfig::default(), small).unwrap();
+    server.receive(&b"a NOOP\r\n".repeat(24)).unwrap();
+    assert_eq!(
+        server.receive(b"a NOOP\r\n"),
+        Err(ServerError::Wire(Error::TooLarge(Oversize::Total)))
+    );
+    assert!(sent(&mut server).contains("* BYE "));
+
+    let bad = ServerConfig {
+        capabilities: vec!["X\r\n* BYE".into()],
+        ..ServerConfig::default()
+    };
+    assert!(Server::new(Transport::Tls, bad, small).is_err());
+}
+
+/// Octets that look like protocol, in any order.
+#[test]
+fn garbage_from_a_client_neither_panics_nor_runs_out_of_bounds() {
+    const COMMANDS: &[&str] = &[
+        "NOOP",
+        "LOGIN",
+        "SELECT",
+        "APPEND",
+        "IDLE",
+        "STARTTLS",
+        "AUTHENTICATE",
+        "LOGOUT",
+        "CAPABILITY",
+        "UID",
+        "FETCH",
+        "ID",
+    ];
+    const WORDS: &[&str] = &[
+        " ", " ", "\r\n", "{", "}", "{3}", "{0}", "~{2}", "{101}", "(", ")", "\"", "\\", "[", "]",
+        "*", "+", "$", "DONE", "a", "1", "PLAIN", "NIL", "\u{e9}", "==", "eA==",
+    ];
+    // Each ends a session, so they are rare.
+    const FATAL: &[&str] = &["\r", "\n", "\0", "{4097+}"];
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed % u64::try_from(n).unwrap()).unwrap()
+    };
+    let limits = Limits {
+        line: 200,
+        literal: 100,
+        total: 400,
+        nodes: 40,
+        depth: 4,
+        ..Limits::default()
+    };
+    let config = ServerConfig {
+        capabilities: vec!["AUTH=PLAIN".into(), "ID".into()],
+        starttls: true,
+        allow_cleartext_auth: true,
+        ..ServerConfig::default()
+    };
+    let mut delivered = 0u32;
+    for _ in 0..4000 {
+        let mut server = Server::new(Transport::Cleartext, config.clone(), limits).unwrap();
+        'session: for _ in 0..30 {
+            let mut chunk = String::new();
+            if next(2) == 0 {
+                chunk.push_str("t ");
+                chunk.push_str(COMMANDS[next(COMMANDS.len())]);
+                chunk.push(' ');
+            }
+            for _ in 0..next(10) {
+                chunk.push_str(WORDS[next(WORDS.len())]);
+            }
+            if next(60) == 0 {
+                chunk.push_str(FATAL[next(FATAL.len())]);
+            }
+            if next(2) == 0 {
+                chunk.push_str("\r\n");
+            }
+            if server.receive(chunk.as_bytes()).is_err() {
+                break;
+            }
+            loop {
+                match server.poll() {
+                    Ok(Some(ServerEvent::Command(c))) => {
+                        delivered += 1;
+                        if c.name == "AUTHENTICATE" && next(2) == 0 {
+                            server.challenge(b"?").unwrap();
+                        } else {
+                            let status = if next(3) == 0 { Status::No } else { Status::Ok };
+                            server.complete(status, None, "x").unwrap();
+                        }
+                    }
+                    Ok(Some(ServerEvent::AuthResponse(_))) => {
+                        server.complete(Status::Ok, None, "x").unwrap();
+                    }
+                    Ok(Some(ServerEvent::StartTls)) => server.tls_established().unwrap(),
+                    Ok(Some(_)) => {}
+                    Ok(None) => break,
+                    Err(_) => break 'session,
+                }
+            }
+            server.take_output();
+        }
+    }
+    // The garbage gets past the parser often enough to mean something.
+    assert!(delivered > 300, "{delivered}");
+}

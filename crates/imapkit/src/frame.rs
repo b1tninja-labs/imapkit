@@ -121,6 +121,13 @@ pub enum FrameEvent {
     },
     /// The next piece of the literal that [`LiteralBegin`](Self::LiteralBegin) announced.
     LiteralData(Vec<u8>),
+    /// Only for commands, after [`Framer::reject_oversized_literals`]: a synchronizing literal over a limit
+    /// was announced. The command is dropped. Answer it with a tagged `BAD` instead of a continuation request,
+    /// and the client does not send the octets (RFC 7888 section 4).
+    Refused {
+        /// The command's first line, which begins with its tag. It may hold a password.
+        line: Vec<u8>,
+    },
 }
 
 impl fmt::Debug for FrameEvent {
@@ -134,6 +141,7 @@ impl fmt::Debug for FrameEvent {
                 .field("len", len)
                 .finish_non_exhaustive(),
             Self::LiteralData(data) => write!(f, "LiteralData({} octets)", data.len()),
+            Self::Refused { .. } => f.write_str("Refused"),
         }
     }
 }
@@ -165,6 +173,7 @@ pub struct Framer {
     total: usize,
     /// Literals longer than this that hold a body section are delivered in pieces.
     stream_over: Option<usize>,
+    refuse_oversized: bool,
     failed: Option<Error>,
 }
 
@@ -199,6 +208,7 @@ impl Framer {
             pending: None,
             total: 0,
             stream_over: None,
+            refuse_oversized: false,
             failed: None,
         }
     }
@@ -210,6 +220,48 @@ impl Framer {
     pub fn stream_sections_over(mut self, over: usize) -> Self {
         self.stream_over = Some(over);
         self
+    }
+
+    /// Report a synchronizing literal that exceeds a limit as [`FrameEvent::Refused`] and go on with the next
+    /// command, rather than fail. A non-synchronizing literal is already on its way and stays an error. A
+    /// reader of responses ignores this.
+    #[must_use]
+    pub fn reject_oversized_literals(mut self) -> Self {
+        self.refuse_oversized = true;
+        self
+    }
+
+    /// Change the limits. Only between commands.
+    pub(crate) fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+    }
+
+    /// The first line of the command being read, for one that waits for a continuation request.
+    pub(crate) fn first_line(&self) -> &[u8] {
+        self.segments
+            .first()
+            .map(|s| s.text.as_slice())
+            .or_else(|| self.pending.as_ref().map(|p| p.text.as_slice()))
+            .unwrap_or(&[])
+    }
+
+    /// Drop the command being read: the answer to its literal is not a continuation request.
+    pub(crate) fn abandon(&mut self) {
+        self.segments = Vec::new();
+        self.pending = None;
+        self.total = 0;
+    }
+
+    /// The next line as it is, for the continuation lines of `AUTHENTICATE` and `IDLE`, which are not commands.
+    /// Only between commands.
+    pub(crate) fn raw_line(&mut self) -> Result<Option<Vec<u8>>, Error> {
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        self.line().inspect_err(|&e| {
+            self.failed = Some(e);
+            self.buf = LineBuffer::new();
+        })
     }
 
     /// Append octets received from the transport.
@@ -304,14 +356,14 @@ impl Framer {
             let Some(mut line) = self.line()? else {
                 return Ok(None);
             };
-            self.total += line.len() + 2;
+            self.total = self.total.saturating_add(line.len() + 2);
             if line.contains(&0) {
                 return Err(Error::Syntax("NUL in a line"));
             }
             let may_hold_literal =
                 self.commands || !self.segments.is_empty() || is_data_line(&line);
             let found = if may_hold_literal {
-                marker(&line)?
+                marker(&line)
             } else {
                 None
             };
@@ -339,14 +391,22 @@ impl Framer {
             } else {
                 self.limits.literal
             };
-            if m.len > limit || (m.non_sync && m.len > self.limits.non_sync_literal) {
-                return Err(Error::TooLarge(Oversize::Literal));
-            }
-            if section.is_none() && m.len > self.limits.total.saturating_sub(self.total) {
-                return Err(Error::TooLarge(Oversize::Total));
-            }
-            if self.segments.len() >= self.limits.nodes {
-                return Err(Error::TooLarge(Oversize::Nodes));
+            let over = if m.len > limit || (m.non_sync && m.len > self.limits.non_sync_literal) {
+                Some(Oversize::Literal)
+            } else if section.is_none() && m.len > self.limits.total.saturating_sub(self.total) {
+                Some(Oversize::Total)
+            } else {
+                (self.segments.len() >= self.limits.nodes).then_some(Oversize::Nodes)
+            };
+            if let Some(over) = over {
+                if !(self.refuse_oversized && self.commands && !m.non_sync) {
+                    return Err(Error::TooLarge(over));
+                }
+                let segments = mem::take(&mut self.segments);
+                self.total = 0;
+                return Ok(Some(FrameEvent::Refused {
+                    line: segments.into_iter().next().map_or(line, |s| s.text),
+                }));
             }
             let begin = section.map(|(sequence, item)| FrameEvent::LiteralBegin {
                 sequence,
@@ -354,7 +414,7 @@ impl Framer {
                 len: m.len as u64,
             });
             if begin.is_none() {
-                self.total += m.len;
+                self.total = self.total.saturating_add(m.len);
             }
             line.truncate(m.start);
             // The announced length is the peer's word: grow as the octets arrive.
@@ -432,32 +492,26 @@ struct Marker {
 }
 
 /// The literal marker that ends `line`: `{n}`, `{n+}` or `~{n}`.
-fn marker(line: &[u8]) -> Result<Option<Marker>, Error> {
-    let Some(body) = line.strip_suffix(b"}") else {
-        return Ok(None);
-    };
-    let Some(open) = body.iter().rposition(|&b| b == b'{') else {
-        return Ok(None);
-    };
+fn marker(line: &[u8]) -> Option<Marker> {
+    let body = line.strip_suffix(b"}")?;
+    let open = body.iter().rposition(|&b| b == b'{')?;
     let inside = body.get(open + 1..).unwrap_or(&[]);
     let (digits, non_sync) = match inside.strip_suffix(b"+") {
         Some(d) => (d, true),
         None => (inside, false),
     };
     if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
-        return Ok(None);
+        return None;
     }
-    let len = digits
-        .iter()
-        .try_fold(0usize, |n, &d| {
-            n.checked_mul(10)?.checked_add(usize::from(d - b'0'))
-        })
-        .ok_or(Error::TooLarge(Oversize::Literal))?;
+    // A count past `usize` is past every limit.
+    let len = digits.iter().fold(0usize, |n, &d| {
+        n.saturating_mul(10).saturating_add(usize::from(d - b'0'))
+    });
     let binary = open > 0 && body.get(open - 1) == Some(&b'~');
-    Ok(Some(Marker {
+    Some(Marker {
         start: open - usize::from(binary),
         len,
         non_sync,
         binary,
-    }))
+    })
 }

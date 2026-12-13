@@ -87,7 +87,7 @@ fn has_no_security_layer(name: &str) -> bool {
 }
 
 /// Whether the mechanism's messages give the credential away to whoever reads them.
-fn sends_the_credential(name: &str) -> bool {
+pub(crate) fn sends_the_credential(name: &str) -> bool {
     ["PLAIN", "LOGIN", "OAUTHBEARER", "XOAUTH2"]
         .iter()
         .any(|m| name.eq_ignore_ascii_case(m))
