@@ -1,18 +1,6 @@
 //! One ignored stub for every open row of `ROADMAP.md`.
 
 #[test]
-#[ignore = "imap.ext.condstore"]
-fn imap_ext_condstore() {
-    unimplemented!();
-}
-
-#[test]
-#[ignore = "imap.ext.qresync"]
-fn imap_ext_qresync() {
-    unimplemented!();
-}
-
-#[test]
 #[ignore = "imap.ext.id"]
 fn imap_ext_id() {
     unimplemented!();

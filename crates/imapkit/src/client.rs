@@ -16,7 +16,7 @@ mod commands;
 mod sasl;
 
 pub use collect::{Reply, SearchResult};
-pub use commands::{AppendOptions, MailboxName, StatusItem, StoreAction};
+pub use commands::{AppendOptions, MailboxName, Qresync, SelectOptions, StatusItem, StoreAction};
 
 use crate::command::{Command, CommandError, Encoding, NonSync};
 use crate::error::Error;
@@ -161,6 +161,11 @@ pub struct Mailbox {
     pub uid_next: Option<u32>,
     /// Whether the server opened it read-only.
     pub read_only: bool,
+    /// The last `HIGHESTMODSEQ` the server reported (RFC 7162 section 3.1.2.1). The `MODSEQ` of a
+    /// [`Data::Fetch`] does not change it.
+    pub highest_mod_seq: Option<u64>,
+    /// The server said `NOMODSEQ`: the mailbox keeps no mod-sequences, and nothing that uses them is sent.
+    pub no_mod_seq: bool,
 }
 
 /// What [`Client::poll`] reports.
@@ -289,7 +294,9 @@ struct Pending {
     held: usize,
     /// The mailbox a `STATUS` asked about, as written.
     mailbox: Vec<u8>,
-    /// Whether an `ENABLE` was answered with `ENABLED IMAP4rev2`.
+    /// The capability an `ENABLE` asked for.
+    enabling: &'static str,
+    /// Whether an `ENABLED` response named it.
     enabled: bool,
     /// The mechanism that answers the challenges of an `AUTHENTICATE`.
     sasl: Option<sasl::Exchange>,
@@ -305,15 +312,13 @@ enum Turn {
     Done,
 }
 
-/// Where the session stands with `ENABLE IMAP4rev2`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Enabling {
-    /// Not on, and it may still be asked for.
-    Possible,
-    /// On.
-    Rev2,
-    /// Not on, and a mailbox was selected, after which `ENABLE` may not be sent.
-    TooLate,
+/// What `ENABLE` has turned on, and whether it may still be sent.
+#[derive(Debug, Clone, Copy, Default)]
+struct Enabled {
+    rev2: bool,
+    qresync: bool,
+    /// A mailbox was selected, after which `ENABLE` may not be sent (RFC 9051 section 6.3.1).
+    too_late: bool,
 }
 
 /// The state of an `APPEND` literal.
@@ -343,7 +348,7 @@ pub struct Client {
     mailbox: Option<Mailbox>,
     /// The commands in flight, oldest first. Only the newest can be waiting for the server.
     pending: VecDeque<Pending>,
-    enabling: Enabling,
+    enabled: Enabled,
     sasl_error: Option<mxkit_sasl::Error>,
     output: Vec<u8>,
     tags: u64,
@@ -378,7 +383,7 @@ impl Client {
             capabilities: None,
             mailbox: None,
             pending: VecDeque::new(),
-            enabling: Enabling::Possible,
+            enabled: Enabled::default(),
             sasl_error: None,
             output: Vec::new(),
             tags: 0,
@@ -578,8 +583,7 @@ impl Client {
     /// revisions advertised means rev1 behaviour until then (RFC 9051 section 7.2.2).
     #[must_use]
     pub fn is_rev2(&self) -> bool {
-        self.enabling == Enabling::Rev2
-            || (self.has_capability("IMAP4rev2") && !self.has_capability("IMAP4rev1"))
+        self.enabled.rev2 || (self.has_capability("IMAP4rev2") && !self.has_capability("IMAP4rev1"))
     }
 
     fn responses(&self) -> Framer {
@@ -698,6 +702,7 @@ impl Client {
             reply: Reply::for_command(kind),
             held: 0,
             mailbox: Vec::new(),
+            enabling: "",
             enabled: false,
             sasl: None,
         });
@@ -821,6 +826,12 @@ impl Client {
         let mut line = response.line;
         self.screen(&mut line);
         let ok = line.status == Status::Ok;
+        // RFC 7162 section 3.2.7: an expunge reports the new value in its tagged response.
+        if let (Some(Code::HighestModSeq(n)), Some(m)) = (&line.code, &mut self.mailbox) {
+            if self.state == State::Selected {
+                m.highest_mod_seq = Some(*n);
+            }
+        }
         // A refusal before the literal was asked for just drops it. Anything else leaves the server and the
         // client disagreeing about where the message ends.
         if p.upload.is_some_and(|u| ok || u.ready) {
@@ -859,7 +870,10 @@ impl Client {
                     self.capabilities = None;
                 }
             }
-            CommandKind::Enable if ok && p.enabled => self.enabling = Enabling::Rev2,
+            CommandKind::Enable if ok && p.enabled => match p.enabling {
+                "QRESYNC" => self.enabled.qresync = true,
+                _ => self.enabled.rev2 = true,
+            },
             CommandKind::Select | CommandKind::Examine => {
                 if ok {
                     self.state = State::Selected;
@@ -919,8 +933,13 @@ impl Client {
                     | Data::Expunge(_)
                     | Data::Flags(_)
                     | Data::Fetch { .. }
+                    | Data::Vanished { .. }
             )
         {
+            return Ok(None);
+        }
+        // RFC 7162 section 3.2.10: only a client that enabled QRESYNC is sent VANISHED.
+        if matches!(data, Data::Vanished { .. }) && !self.enabled.qresync {
             return Ok(None);
         }
         if let Some(m) = self.mailbox.as_mut().filter(|_| open) {
@@ -936,7 +955,27 @@ fn track(m: &mut Mailbox, data: &Data) {
         Data::Exists(n) => m.exists = *n,
         Data::Expunge(_) => m.exists = m.exists.saturating_sub(1),
         Data::Flags(f) => m.flags.clone_from(f),
+        // Only without `EARLIER` do the messages leave the count (RFC 7162 section 3.2.10).
+        Data::Vanished {
+            earlier: false,
+            uids,
+        } => {
+            let gone = uids.iter().fold(0u64, |n, &(a, b)| {
+                n.saturating_add(u64::from(b.saturating_sub(a)) + 1)
+            });
+            m.exists = m
+                .exists
+                .saturating_sub(u32::try_from(gone).unwrap_or(u32::MAX));
+        }
         Data::Status(line) => match &line.code {
+            Some(Code::HighestModSeq(n)) => {
+                m.highest_mod_seq = Some(*n);
+                m.no_mod_seq = false;
+            }
+            Some(Code::NoModSeq) => {
+                m.highest_mod_seq = None;
+                m.no_mod_seq = true;
+            }
             Some(Code::Closed) => *m = Mailbox::default(),
             Some(Code::UidValidity(n)) => m.uid_validity = Some(*n),
             Some(Code::UidNext(n)) => m.uid_next = Some(*n),

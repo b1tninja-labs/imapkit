@@ -80,6 +80,12 @@ pub enum Code {
     },
     /// `CLOSED`: what follows belongs to the newly selected mailbox.
     Closed,
+    /// `HIGHESTMODSEQ` (RFC 7162 section 3.1.2.1).
+    HighestModSeq(u64),
+    /// `NOMODSEQ`: the mailbox keeps no mod-sequences.
+    NoModSeq,
+    /// `MODIFIED`: the set of messages a conditional `STORE` left alone, because they had changed.
+    Modified(String),
     /// Any other code, or a known one that did not parse. RFC 9051 section 7.1: a client ignores what it does
     /// not recognize.
     Other {
@@ -142,6 +148,8 @@ pub struct MailboxStatus {
     pub deleted: Option<u32>,
     /// `SIZE`, in octets.
     pub size: Option<u64>,
+    /// `HIGHESTMODSEQ`; zero for a mailbox that keeps no mod-sequences (RFC 7162 section 3.1.7).
+    pub highest_mod_seq: Option<u64>,
     /// Items of extensions.
     pub other: Vec<(String, Value)>,
 }
@@ -183,6 +191,8 @@ pub struct Esearch {
     pub count: Option<u32>,
     /// `ALL`, as a sequence set.
     pub all: Option<String>,
+    /// `MODSEQ`: the highest mod-sequence of the matches (RFC 7162 section 3.1.10).
+    pub modseq: Option<u64>,
     /// Return items of extensions.
     pub other: Vec<(String, Value)>,
 }
@@ -230,6 +240,14 @@ pub enum Data {
     Recent(u32),
     /// The message with this sequence number was removed.
     Expunge(u32),
+    /// `VANISHED` (RFC 7162 section 3.2.10): the messages with these UIDs are gone.
+    Vanished {
+        /// Whether it answers a `QRESYNC` `SELECT` or a `UID FETCH (VANISHED)` about messages removed earlier,
+        /// which were never counted in this session.
+        earlier: bool,
+        /// Inclusive UID ranges. The server chose them, so a single range may cover billions.
+        uids: Vec<(u32, u32)>,
+    },
     /// Data about one message.
     Fetch {
         /// The message sequence number.
@@ -364,6 +382,11 @@ fn code(inside: &[u8]) -> Code {
         "READ-WRITE" => Some(Code::ReadWrite),
         "TRYCREATE" => Some(Code::TryCreate),
         "CLOSED" => Some(Code::Closed),
+        "HIGHESTMODSEQ" => number(args)
+            .filter(|&n| n > 0 && i64::try_from(n).is_ok())
+            .map(Code::HighestModSeq),
+        "NOMODSEQ" => Some(Code::NoModSeq),
+        "MODIFIED" => uid_set(args).ok().map(|_| Code::Modified(lossy(args))),
         "CAPABILITY" => Some(Code::Capability(words(args))),
         "UIDNEXT" => nz().map(Code::UidNext),
         "UIDVALIDITY" => nz().map(Code::UidValidity),
@@ -395,6 +418,24 @@ fn code(inside: &[u8]) -> Code {
         arguments: (!args.is_empty()).then(|| lossy(args)),
         name,
     })
+}
+
+/// The ranges of a set of numbers, which holds no `*`.
+pub(crate) fn uid_set(set: &[u8]) -> Result<Vec<(u32, u32)>, Error> {
+    let id = |text: &[u8]| {
+        number(text)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+            .ok_or(Error::Syntax("bad set of numbers"))
+    };
+    set.split(|&b| b == b',')
+        .map(|element| {
+            let mut ends = element.splitn(2, |&b| b == b':');
+            let a = id(ends.next().unwrap_or(&[]))?;
+            let b = ends.next().map_or(Ok(a), id)?;
+            Ok((a.min(b), a.max(b)))
+        })
+        .collect()
 }
 
 /// A UIDVALIDITY followed by exactly `sets` UID sets.
@@ -461,6 +502,7 @@ fn data(c: &mut Cursor<'_>) -> Result<Data, Error> {
         "SEARCH" => search(c)?,
         "ESEARCH" => Data::Esearch(esearch(c)?),
         "NAMESPACE" => Data::Namespace(namespaces(c)?),
+        "VANISHED" => vanished(c)?,
         "STATUS" => Data::MailboxStatus(mailbox_status(c)?),
         _ => Data::Other {
             values: c.rest()?,
@@ -482,6 +524,25 @@ fn fetch(c: &mut Cursor<'_>, sequence: u32) -> Result<Data, Error> {
         items.push(FetchItem { name, value });
     }
     Ok(Data::Fetch { sequence, items })
+}
+
+fn vanished(c: &mut Cursor<'_>) -> Result<Data, Error> {
+    let mut value = next_value(c)?;
+    let mut earlier = false;
+    if let Value::List(tag) = &value {
+        if !matches!(tag.as_slice(), [Value::Atom(a)] if a.eq_ignore_ascii_case(b"EARLIER")) {
+            return Err(Error::Syntax("bad VANISHED tag"));
+        }
+        earlier = true;
+        value = next_value(c)?;
+    }
+    let Value::Atom(set) = value else {
+        return Err(Error::Syntax("expected a UID set"));
+    };
+    Ok(Data::Vanished {
+        earlier,
+        uids: uid_set(&set)?,
+    })
 }
 
 /// A quoted hierarchy delimiter or `NIL`.
@@ -589,6 +650,7 @@ fn mailbox_status(c: &mut Cursor<'_>) -> Result<MailboxStatus, Error> {
             "UNSEEN" => out.unseen = Some(number32()?),
             "DELETED" => out.deleted = Some(number32()?),
             "SIZE" => out.size = Some(number()?),
+            "HIGHESTMODSEQ" => out.highest_mod_seq = Some(number()?),
             _ => out.other.push((key, value)),
         }
     }
@@ -650,6 +712,13 @@ fn esearch(c: &mut Cursor<'_>) -> Result<Esearch, Error> {
             "MAX" => out.max = Some(count()?),
             "COUNT" => out.count = Some(count()?),
             "ALL" => out.all = value.as_astring().map(lossy),
+            "MODSEQ" => {
+                out.modseq = Some(
+                    value
+                        .as_number()
+                        .ok_or(Error::Syntax("expected a number"))?,
+                );
+            }
             _ => out.other.push((key, value)),
         }
     }

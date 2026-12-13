@@ -8,8 +8,9 @@ use imapkit::sasl::{
 
 use imapkit::{
     AppendOptions, Client, ClientError, Code, CommandError, CommandKind, Data, Date, DateTime,
-    Error, Event, FetchAttribute, IDLE_RENEW_AFTER, Limits, Namespace, Namespaces, Partial, Reply,
-    SearchKey, Section, SectionText, State, Status, StatusItem, StoreAction, Tag, Transport,
+    Error, Event, FetchAttribute, IDLE_RENEW_AFTER, Limits, MessageData, Namespace, Namespaces,
+    Partial, Qresync, Reply, SearchKey, Section, SectionText, SelectOptions, State, Status,
+    StatusItem, StoreAction, Tag, Transport,
 };
 use mxkit_core::base64;
 
@@ -1680,4 +1681,346 @@ fn move_is_sent_when_advertised_and_its_responses_are_reported() {
     let mut c = selected_with("IMAP4rev2", 3);
     c.move_messages("1", "Trash").unwrap();
     assert_eq!(sent(&mut c), "A2 MOVE 1 Trash\r\n");
+}
+
+fn condstore_options() -> SelectOptions {
+    SelectOptions {
+        condstore: true,
+        qresync: None,
+    }
+}
+
+#[test]
+fn condstore_reports_mod_sequences_and_writes_its_modifiers() {
+    nothing_of_condstore_is_sent_without_it();
+    let mut c = condstore_fetch_and_store();
+    condstore_status_expunge_and_nomodseq(&mut c);
+}
+
+fn nothing_of_condstore_is_sent_without_it() {
+    // Without the extension nothing that needs it is written.
+    let mut c = selected_with("IMAP4rev2", 3);
+    let refused = [
+        c.select_with("INBOX", &condstore_options()),
+        c.fetch("1", &[FetchAttribute::ModSeq]),
+        c.fetch_changed_since("1", &[FetchAttribute::Flags], 1),
+        c.store_unchanged_since("1", 1, StoreAction::Add, false, &["\\Seen"]),
+        c.search(&[SearchKey::Not(Box::new(SearchKey::ModSeq(1)))]),
+        c.status("x", &[StatusItem::HighestModSeq]),
+    ];
+    for r in refused {
+        assert!(matches!(r, Err(ClientError::State(_))), "{r:?}");
+    }
+    assert_eq!(sent(&mut c), "");
+    assert_eq!(c.state(), State::Selected);
+}
+
+/// A session that selected with `CONDSTORE`, after its modifiers were used.
+fn condstore_fetch_and_store() -> Client {
+    let mut c = authenticated("IMAP4rev1 CONDSTORE");
+    c.select_with("INBOX", &condstore_options()).unwrap();
+    assert_eq!(sent(&mut c), "A1 SELECT INBOX (CONDSTORE)\r\n");
+    feed(
+        &mut c,
+        "* 172 EXISTS\r\n* OK [HIGHESTMODSEQ 715194045007] Ok\r\nA1 OK done\r\n",
+    );
+    assert_eq!(c.mailbox().unwrap().highest_mod_seq, Some(715_194_045_007));
+
+    c.fetch("1:3", &[FetchAttribute::ModSeq]).unwrap();
+    assert_eq!(sent(&mut c), "A2 FETCH 1:3 (MODSEQ)\r\n");
+    let events = feed(&mut c, "* 1 FETCH (MODSEQ (624140003))\r\nA2 OK done\r\n");
+    let Data::Fetch { items, .. } = data_of(&events)[0] else {
+        panic!("{events:?}");
+    };
+    assert_eq!(items[0].data(), Ok(MessageData::ModSeq(624_140_003)));
+
+    c.uid_fetch_changed_since("1:*", &[FetchAttribute::Flags], 12345)
+        .unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A3 UID FETCH 1:* (FLAGS) (CHANGEDSINCE 12345)\r\n"
+    );
+    feed(&mut c, "A3 OK done\r\n");
+    c.fetch_changed_since("2", &[FetchAttribute::Uid], 7)
+        .unwrap();
+    assert_eq!(sent(&mut c), "A4 FETCH 2 (UID) (CHANGEDSINCE 7)\r\n");
+    feed(&mut c, "A4 OK done\r\n");
+
+    // RFC 7162 section 3.1.3, examples 6 and 7.
+    c.store_unchanged_since("7,5,9", 320_162_338, StoreAction::Add, true, &["\\Deleted"])
+        .unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A5 STORE 7,5,9 (UNCHANGEDSINCE 320162338) +FLAGS.SILENT (\\Deleted)\r\n"
+    );
+    let events = feed(&mut c, "A5 OK [MODIFIED 7,9] Conditional STORE failed\r\n");
+    assert!(matches!(
+        &events[0],
+        Event::Completed { line, .. } if line.code == Some(Code::Modified("7,9".into()))
+    ));
+    c.uid_store_unchanged_since("12", 0, StoreAction::Add, false, &["$MDNSent"])
+        .unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A6 UID STORE 12 (UNCHANGEDSINCE 0) +FLAGS ($MDNSent)\r\n"
+    );
+    feed(&mut c, "A6 OK done\r\n");
+
+    c.search(&[SearchKey::ModSeq(620_162_338)]).unwrap();
+    assert_eq!(sent(&mut c), "A7 SEARCH MODSEQ 620162338\r\n");
+    let events = feed(
+        &mut c,
+        "* SEARCH 2 5 6 (MODSEQ 917162500)\r\nA7 OK done\r\n",
+    );
+    let Reply::Search(found) = reply_of(&events) else {
+        panic!("{events:?}");
+    };
+    assert_eq!((found.ids().count(), found.modseq), (3, Some(917_162_500)));
+    // Section 3.1.10, example 19.
+    c.search(&[SearchKey::ModSeq(1234)]).unwrap();
+    sent(&mut c);
+    let events = feed(
+        &mut c,
+        "* ESEARCH (TAG \"A8\") ALL 1:3,5 MODSEQ 1236\r\nA8 OK done\r\n",
+    );
+    let Reply::Search(found) = reply_of(&events) else {
+        panic!("{events:?}");
+    };
+    assert_eq!((found.ids().count(), found.modseq), (4, Some(1236)));
+
+    c
+}
+
+fn condstore_status_expunge_and_nomodseq(c: &mut Client) {
+    c.status("blurdybloop", &[StatusItem::HighestModSeq])
+        .unwrap();
+    assert_eq!(sent(c), "A9 STATUS blurdybloop (HIGHESTMODSEQ)\r\n");
+    let events = feed(
+        c,
+        "* STATUS blurdybloop (HIGHESTMODSEQ 7011231777)\r\nA9 OK done\r\n",
+    );
+    assert!(matches!(
+        reply_of(&events),
+        Reply::Status(s) if s.highest_mod_seq == Some(7_011_231_777)
+    ));
+
+    // Section 3.2.7: an expunge reports the new value in its completion.
+    c.expunge().unwrap();
+    sent(c);
+    feed(c, "A10 OK [HIGHESTMODSEQ 20010715194045319] expunged\r\n");
+    assert_eq!(
+        c.mailbox().unwrap().highest_mod_seq,
+        Some(20_010_715_194_045_319)
+    );
+
+    // Values outside 63 bits are not written.
+    assert!(
+        c.fetch_changed_since("1", &[FetchAttribute::Uid], 0)
+            .is_err()
+    );
+    assert!(
+        c.fetch_changed_since("1", &[FetchAttribute::Uid], 1 << 63)
+            .is_err()
+    );
+    assert!(
+        c.store_unchanged_since("1", u64::MAX, StoreAction::Add, false, &[])
+            .is_err()
+    );
+    assert!(c.search(&[SearchKey::ModSeq(u64::MAX)]).is_err());
+    assert_eq!(sent(c), "");
+
+    // A mailbox without mod-sequences gets none of it (section 3.1.2.2).
+    c.select_with("other", &condstore_options()).unwrap();
+    sent(c);
+    feed(
+        c,
+        "* OK [CLOSED] x\r\n* OK [NOMODSEQ] Sorry\r\nA11 OK done\r\n",
+    );
+    let mailbox = c.mailbox().unwrap();
+    assert_eq!((mailbox.highest_mod_seq, mailbox.no_mod_seq), (None, true));
+    assert!(matches!(
+        c.fetch("1", &[FetchAttribute::ModSeq]),
+        Err(ClientError::State(_))
+    ));
+    assert!(matches!(
+        c.store_unchanged_since("1", 1, StoreAction::Add, false, &[]),
+        Err(ClientError::State(_))
+    ));
+    assert_eq!(sent(c), "");
+}
+
+fn last_seen() -> SelectOptions {
+    SelectOptions {
+        condstore: false,
+        qresync: Some(Qresync {
+            uid_validity: 67_890_007,
+            mod_seq: 90_060_115_194_045_000,
+            known_uids: Some("41:211,214:541".into()),
+            sequence_match: None,
+        }),
+    }
+}
+
+#[test]
+fn qresync_resynchronizes_with_vanished_after_enable() {
+    let c = nothing_of_qresync_is_sent_before_enable();
+    let mut c = resynchronize(c);
+    qresync_parameters_are_held_to_the_grammar(&mut c);
+    vanished_is_believed_only_as_the_grammar_has_it();
+}
+
+/// The session that may now enable it.
+fn nothing_of_qresync_is_sent_before_enable() -> Client {
+    let known = last_seen();
+    // Not before ENABLE has been confirmed.
+    let mut c = authenticated("IMAP4rev1 ENABLE CONDSTORE QRESYNC");
+    assert!(matches!(
+        c.select_with("INBOX", &known),
+        Err(ClientError::State(_))
+    ));
+    assert_eq!(sent(&mut c), "");
+    let mut bare = authenticated("IMAP4rev1 ENABLE CONDSTORE");
+    assert!(matches!(bare.enable_qresync(), Err(ClientError::State(_))));
+    assert_eq!(sent(&mut bare), "");
+
+    // An ENABLED that does not name it turns nothing on.
+    let mut deaf = authenticated("IMAP4rev1 ENABLE QRESYNC");
+    deaf.enable_qresync().unwrap().unwrap();
+    feed(&mut deaf, "* ENABLED\r\nA1 OK done\r\n");
+    assert!(matches!(
+        deaf.select_with("INBOX", &known),
+        Err(ClientError::State(_))
+    ));
+    c
+}
+
+fn resynchronize(mut c: Client) -> Client {
+    let known = last_seen();
+    let tag = c.enable_qresync().unwrap().unwrap();
+    assert_eq!(sent(&mut c), format!("{tag} ENABLE QRESYNC\r\n"));
+    feed(&mut c, "* ENABLED QRESYNC\r\nA1 OK done\r\n");
+    assert_eq!(c.enable_qresync(), Ok(None));
+    assert!(!c.is_rev2());
+
+    c.select_with("INBOX", &known).unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A2 SELECT INBOX (QRESYNC (67890007 90060115194045000 41:211,214:541))\r\n"
+    );
+    // RFC 7162 section 3.2.5.1.
+    let events = feed(
+        &mut c,
+        "* 100 EXISTS\r\n\
+         * OK [UIDVALIDITY 67890007] x\r\n\
+         * OK [HIGHESTMODSEQ 90060115205545359] x\r\n\
+         * VANISHED (EARLIER) 41,43:116,118,120:211,214:540\r\n\
+         * 49 FETCH (UID 117 FLAGS (\\Seen \\Answered) MODSEQ (90060115194045001))\r\n\
+         A2 OK [READ-WRITE] mailbox selected\r\n",
+    );
+    let data = data_of(&events);
+    assert!(data.contains(&&Data::Vanished {
+        earlier: true,
+        uids: vec![(41, 41), (43, 116), (118, 118), (120, 211), (214, 540)],
+    }));
+    assert!(matches!(
+        data.last(),
+        Some(Data::Fetch { sequence: 49, .. })
+    ));
+    // What vanished earlier was never counted.
+    assert_eq!(c.mailbox().unwrap().exists, 100);
+
+    // Without EARLIER each UID takes one from the count (section 3.2.10.2).
+    c.uid_expunge("505:510").unwrap_err();
+    c.expunge().unwrap();
+    sent(&mut c);
+    let events = feed(
+        &mut c,
+        "* VANISHED 505,507:508,625\r\nA3 OK [HIGHESTMODSEQ 90060115205545360] done\r\n",
+    );
+    assert!(matches!(
+        data_of(&events)[0],
+        Data::Vanished { earlier: false, uids } if uids.len() == 3
+    ));
+    assert_eq!(c.mailbox().unwrap().exists, 96);
+    // A set of billions cannot take the count below zero.
+    c.noop().unwrap();
+    sent(&mut c);
+    feed(
+        &mut c,
+        "* VANISHED 1:4294967295,1:4294967295\r\nA4 OK done\r\n",
+    );
+    assert_eq!(c.mailbox().unwrap().exists, 0);
+
+    c.uid_fetch_vanished("300:500", &[FetchAttribute::Flags], 12345)
+        .unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A5 UID FETCH 300:500 (FLAGS) (CHANGEDSINCE 12345 VANISHED)\r\n"
+    );
+    feed(&mut c, "A5 OK done\r\n");
+    c
+}
+
+fn qresync_parameters_are_held_to_the_grammar(c: &mut Client) {
+    // The optional parts, and what the grammar does not allow in them.
+    let mut options = SelectOptions {
+        condstore: true,
+        qresync: Some(Qresync {
+            uid_validity: 7,
+            mod_seq: 9,
+            known_uids: None,
+            sequence_match: Some(("1,3".into(), "2,9".into())),
+        }),
+    };
+    c.examine_with("a b", &options).unwrap();
+    assert_eq!(
+        sent(c),
+        "A6 EXAMINE \"a b\" (CONDSTORE QRESYNC (7 9 (1,3 2,9)))\r\n"
+    );
+    feed(c, "A6 NO gone\r\n");
+    for bad in ["1:*", "$", "0", "", "1 2", "1)\r\nA9 DELETE x"] {
+        options.qresync.as_mut().unwrap().known_uids = Some(bad.into());
+        assert!(
+            matches!(
+                c.select_with("x", &options),
+                Err(ClientError::Command(CommandError::BadToken))
+            ),
+            "{bad:?}"
+        );
+    }
+    let zero = |uid_validity, mod_seq| SelectOptions {
+        condstore: false,
+        qresync: Some(Qresync {
+            uid_validity,
+            mod_seq,
+            ..Qresync::default()
+        }),
+    };
+    assert!(c.select_with("x", &zero(0, 1)).is_err());
+    assert!(c.select_with("x", &zero(1, 0)).is_err());
+    assert_eq!(sent(c), "");
+}
+
+fn vanished_is_believed_only_as_the_grammar_has_it() {
+    // A server that was not asked does not get to remove messages this way.
+    let mut c = selected_with("IMAP4rev2", 5);
+    let events = feed(&mut c, "* VANISHED 1:3\r\n");
+    assert_eq!(events, []);
+    assert_eq!(c.mailbox().unwrap().exists, 5);
+
+    for bad in [
+        "* VANISHED\r\n",
+        "* VANISHED (LATER) 1\r\n",
+        "* VANISHED 1:*\r\n",
+        "* VANISHED 0\r\n",
+        "* VANISHED 1,,2\r\n",
+        "* VANISHED (EARLIER)\r\n",
+        "* VANISHED 1 2\r\n",
+    ] {
+        let mut c = selected_with("IMAP4rev2", 5);
+        assert!(
+            matches!(fails(&mut c, bad), ClientError::Wire(_)),
+            "{bad:?}"
+        );
+    }
 }

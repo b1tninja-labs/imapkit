@@ -115,6 +115,8 @@ pub enum SearchKey {
     Keyword(String),
     /// `LARGER` than this many octets.
     Larger(u64),
+    /// `MODSEQ` (RFC 7162 section 3.1.5): changed at or after this mod-sequence.
+    ModSeq(u64),
     /// `NOT`.
     Not(Box<SearchKey>),
     /// `ON`.
@@ -204,6 +206,17 @@ impl SearchKey {
         Ok(())
     }
 
+    /// Whether it tests mod-sequences. Nesting was bounded by [`needs`](Self::needs).
+    pub(crate) fn tests_mod_sequences(&self) -> bool {
+        match self {
+            Self::ModSeq(_) => true,
+            Self::Not(key) => key.tests_mod_sequences(),
+            Self::Or(a, b) => a.tests_mod_sequences() || b.tests_mod_sequences(),
+            Self::And(keys) => keys.iter().any(Self::tests_mod_sequences),
+            _ => false,
+        }
+    }
+
     /// Add the key to `command`. Nesting was bounded by [`needs`](Self::needs).
     pub(crate) fn write(&self, command: Command) -> Result<Command, CommandError> {
         let name = |name: &str| command.clone().atom(name);
@@ -232,6 +245,7 @@ impl SearchKey {
                 .astring(s.as_bytes()),
             Self::Keyword(f) => flag("KEYWORD", f),
             Self::Larger(n) => Ok(name("LARGER")?.checked(number64(*n)?)),
+            Self::ModSeq(n) => Ok(name("MODSEQ")?.checked(number64(*n)?)),
             Self::Not(key) => key.write(name("NOT")?),
             Self::On(d) => date("ON", *d),
             Self::Or(a, b) => b.write(a.write(name("OR")?)?),

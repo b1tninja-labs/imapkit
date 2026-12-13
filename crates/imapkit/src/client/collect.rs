@@ -4,8 +4,8 @@ use alloc::vec::Vec;
 
 use super::{Client, ClientError, CommandKind, Pending};
 use crate::error::{Error, Oversize};
-use crate::response::{Data, MailboxList, MailboxStatus, Namespaces};
-use crate::value::{Value, number};
+use crate::response::{Data, MailboxList, MailboxStatus, Namespaces, uid_set};
+use crate::value::Value;
 
 /// What the server sent in answer to the command that completed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,22 +61,6 @@ impl SearchResult {
             _ => self.ranges.push((a, b)),
         }
     }
-}
-
-/// Read the `ALL` set of an `ESEARCH` response, which holds no `*`.
-fn ranges(set: &str, out: &mut SearchResult) -> Result<(), Error> {
-    let id = |text: &str| {
-        number(text.as_bytes())
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| n > 0)
-            .ok_or(Error::Syntax("bad set in ESEARCH"))
-    };
-    for element in set.split(',') {
-        let (a, b) = element.split_once(':').unwrap_or((element, element));
-        let (a, b) = (id(a)?, id(b)?);
-        out.add(a.min(b), a.max(b));
-    }
-    Ok(())
 }
 
 /// Roughly the memory a tree takes, to bound what is retained. The tree's depth was bounded when it was read.
@@ -178,8 +162,11 @@ impl Client {
                     }
                     let before = result.ranges.len();
                     if let Some(all) = &esearch.all {
-                        ranges(all, result)?;
+                        for (a, b) in uid_set(all.as_bytes())? {
+                            result.add(a, b);
+                        }
                     }
+                    result.modseq = esearch.modseq.or(result.modseq);
                     let added = result.ranges.len() - before;
                     hold(p, added * 8, limit)?;
                     return Ok(None);
@@ -187,10 +174,9 @@ impl Client {
                 Ok(Some(Data::Esearch(esearch)))
             }
             Data::Enabled(names) => {
-                if names.iter().any(|n| n.eq_ignore_ascii_case("IMAP4rev2")) {
-                    for p in &mut self.pending {
-                        p.enabled |= p.kind == CommandKind::Enable;
-                    }
+                for p in &mut self.pending {
+                    p.enabled |= p.kind == CommandKind::Enable
+                        && names.iter().any(|n| n.eq_ignore_ascii_case(p.enabling));
                 }
                 Ok(Some(Data::Enabled(names)))
             }

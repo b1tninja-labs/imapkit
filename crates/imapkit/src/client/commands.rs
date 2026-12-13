@@ -3,7 +3,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{Client, ClientError, CommandKind, Enabling, Mailbox, State, Tag, Turn, Upload};
+use super::{Client, ClientError, CommandKind, Mailbox, State, Tag, Turn, Upload};
 use crate::command::{Command, CommandError, NonSync};
 use crate::fetch::FetchAttribute;
 use crate::search::{DateTime, Needs, SearchKey};
@@ -72,6 +72,47 @@ pub enum StatusItem {
     Size,
     /// `RECENT`, of `IMAP4rev1`.
     Recent,
+    /// `HIGHESTMODSEQ`, of `CONDSTORE`.
+    HighestModSeq,
+}
+
+/// The parameters of a `SELECT` or `EXAMINE` (RFC 7162).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectOptions {
+    /// `CONDSTORE`: ask for mod-sequences from the start (RFC 7162 section 3.1.8).
+    pub condstore: bool,
+    /// `QRESYNC`: ask what changed since the mailbox was last seen, after [`Client::enable_qresync`].
+    pub qresync: Option<Qresync>,
+}
+
+/// What a client remembers of a mailbox, for the server to say what changed (RFC 7162 section 3.2.5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Qresync {
+    /// The last known `UIDVALIDITY`.
+    pub uid_validity: u32,
+    /// The last known `HIGHESTMODSEQ`.
+    pub mod_seq: u64,
+    /// The UIDs the client knows, such as `41,43:211`; no `*`.
+    pub known_uids: Option<String>,
+    /// Some message sequence numbers and, in the same order, their UIDs, so that the server need not report
+    /// older expunges (section 3.2.5.2); no `*`.
+    pub sequence_match: Option<(String, String)>,
+}
+
+/// A set of numbers that may not hold `*` or `$`.
+fn known_set(command: Command, set: &str) -> Result<Command, CommandError> {
+    if set.contains(['*', '$']) {
+        return Err(CommandError::BadToken);
+    }
+    command.sequence_set(set)
+}
+
+/// A mod-sequence of at most 63 bits and at least `least`.
+fn mod_sequence(n: u64, least: u64) -> Result<Vec<u8>, CommandError> {
+    if n < least || i64::try_from(n).is_err() {
+        return Err(CommandError::BadToken);
+    }
+    Ok(alloc::format!("{n}").into_bytes())
 }
 
 /// What `STORE` does with the flags given.
@@ -194,18 +235,68 @@ impl Client {
     /// capabilities are unknown.
     pub fn enable_rev2(&mut self) -> Result<Option<Tag>, ClientError> {
         self.admit(CommandKind::Enable, false)?;
-        if self.state != State::Authenticated || self.enabling == Enabling::TooLate {
+        self.may_enable()?;
+        let both = self.has_capability("IMAP4rev1") && self.has_capability("IMAP4rev2");
+        if !both || self.enabled.rev2 {
+            return Ok(None);
+        }
+        self.enable("IMAP4rev2").map(Some)
+    }
+
+    /// Send `ENABLE QRESYNC` (RFC 7162 section 3.2.3), which `CONDSTORE` comes with. Once the server confirms
+    /// it, `SELECT` may carry [`Qresync`] and expunges arrive as [`Data::Vanished`](crate::Data::Vanished).
+    /// `Ok(None)` sends nothing: it is already on. Call it after authentication and before the first `SELECT`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] outside the authenticated state, once a mailbox was selected, or when the server
+    /// does not advertise `QRESYNC` and `ENABLE`.
+    pub fn enable_qresync(&mut self) -> Result<Option<Tag>, ClientError> {
+        self.admit(CommandKind::Enable, false)?;
+        self.may_enable()?;
+        if !self.has_capability("QRESYNC") || !self.offers("ENABLE") {
+            return Err(ClientError::State("QRESYNC is not advertised"));
+        }
+        if self.enabled.qresync {
+            return Ok(None);
+        }
+        self.enable("QRESYNC").map(Some)
+    }
+
+    fn may_enable(&self) -> Result<(), ClientError> {
+        if self.state != State::Authenticated || self.enabled.too_late {
             return Err(ClientError::State("ENABLE"));
         }
         if self.capabilities.is_none() {
             return Err(ClientError::State("ask for CAPABILITY before ENABLE"));
         }
-        let both = self.has_capability("IMAP4rev1") && self.has_capability("IMAP4rev2");
-        if !both || self.enabling == Enabling::Rev2 {
-            return Ok(None);
+        Ok(())
+    }
+
+    fn enable(&mut self, capability: &'static str) -> Result<Tag, ClientError> {
+        let command = Command::new("ENABLE")?.atom(capability)?;
+        let tag = self.send(CommandKind::Enable, &command, None)?;
+        if let Some(p) = self.pending.back_mut() {
+            p.enabling = capability;
         }
-        let command = Command::new("ENABLE")?.atom("IMAP4rev2")?;
-        self.send(CommandKind::Enable, &command, None).map(Some)
+        Ok(tag)
+    }
+
+    /// Whether the server has `CONDSTORE`, which `QRESYNC` implies (RFC 7162 section 3.2.3).
+    fn condstore(&self) -> bool {
+        self.has_capability("CONDSTORE") || self.has_capability("QRESYNC")
+    }
+
+    /// Admit a command that reads or tests mod-sequences in the selected mailbox.
+    fn mod_sequences(&self) -> Result<(), ClientError> {
+        if !self.condstore() {
+            return Err(ClientError::State("CONDSTORE is not advertised"));
+        }
+        // RFC 7162 section 3.1.2.2: the server has to reject them.
+        if self.mailbox.as_ref().is_some_and(|m| m.no_mod_seq) {
+            return Err(ClientError::State("the mailbox keeps no mod-sequences"));
+        }
+        Ok(())
     }
 
     /// Send `SELECT`.
@@ -215,7 +306,25 @@ impl Client {
     /// [`ClientError::State`] before authentication, and for a name this session cannot write;
     /// [`ClientError::Command`] for CR, LF or NUL.
     pub fn select<'a>(&mut self, mailbox: impl Into<MailboxName<'a>>) -> Result<Tag, ClientError> {
-        self.open_mailbox(CommandKind::Select, "SELECT", mailbox.into())
+        let options = SelectOptions::default();
+        self.open_mailbox(CommandKind::Select, "SELECT", mailbox.into(), &options)
+    }
+
+    /// Send `SELECT` with parameters. With [`SelectOptions::qresync`] the server reports what changed: a
+    /// [`Data::Vanished`](crate::Data::Vanished) for the messages gone and a [`Data::Fetch`](crate::Data::Fetch)
+    /// for those whose flags changed.
+    ///
+    /// # Errors
+    ///
+    /// As [`select`](Self::select); [`ClientError::State`] for `CONDSTORE` to a server without it and for
+    /// `QRESYNC` before [`enable_qresync`](Self::enable_qresync) was confirmed; [`ClientError::Command`] for a
+    /// zero value or a bad set.
+    pub fn select_with<'a>(
+        &mut self,
+        mailbox: impl Into<MailboxName<'a>>,
+        options: &SelectOptions,
+    ) -> Result<Tag, ClientError> {
+        self.open_mailbox(CommandKind::Select, "SELECT", mailbox.into(), options)
     }
 
     /// Send `EXAMINE`: `SELECT` read-only.
@@ -224,7 +333,21 @@ impl Client {
     ///
     /// As [`select`](Self::select).
     pub fn examine<'a>(&mut self, mailbox: impl Into<MailboxName<'a>>) -> Result<Tag, ClientError> {
-        self.open_mailbox(CommandKind::Examine, "EXAMINE", mailbox.into())
+        let options = SelectOptions::default();
+        self.open_mailbox(CommandKind::Examine, "EXAMINE", mailbox.into(), &options)
+    }
+
+    /// Send `EXAMINE` with parameters.
+    ///
+    /// # Errors
+    ///
+    /// As [`select_with`](Self::select_with).
+    pub fn examine_with<'a>(
+        &mut self,
+        mailbox: impl Into<MailboxName<'a>>,
+        options: &SelectOptions,
+    ) -> Result<Tag, ClientError> {
+        self.open_mailbox(CommandKind::Examine, "EXAMINE", mailbox.into(), options)
     }
 
     fn open_mailbox(
@@ -232,17 +355,55 @@ impl Client {
         kind: CommandKind,
         name: &str,
         mailbox: MailboxName<'_>,
+        options: &SelectOptions,
     ) -> Result<Tag, ClientError> {
         self.in_authenticated(kind)?;
         let command = Command::new(name)?.astring(&self.wire_name(mailbox)?)?;
+        let command = self.select_parameters(command, options)?;
         let tag = self.send(kind, &command, None)?;
         self.mailbox = Some(Mailbox::default());
-        if self.enabling == Enabling::Possible {
-            self.enabling = Enabling::TooLate;
-        }
+        self.enabled.too_late = true;
         // RFC 9051 section 6.3.2: a failing SELECT leaves nothing selected, so nothing is from here on.
         self.state = State::Authenticated;
         Ok(tag)
+    }
+
+    fn select_parameters(
+        &self,
+        mut command: Command,
+        options: &SelectOptions,
+    ) -> Result<Command, ClientError> {
+        if !options.condstore && options.qresync.is_none() {
+            return Ok(command);
+        }
+        command = command.open();
+        if options.condstore {
+            if !self.condstore() {
+                return Err(ClientError::State("CONDSTORE is not advertised"));
+            }
+            command = command.atom("CONDSTORE")?;
+        }
+        if let Some(known) = &options.qresync {
+            if !self.enabled.qresync {
+                return Err(ClientError::State("QRESYNC is not enabled"));
+            }
+            if known.uid_validity == 0 {
+                return Err(CommandError::BadToken.into());
+            }
+            command = command
+                .atom("QRESYNC")?
+                .open()
+                .checked(alloc::format!("{}", known.uid_validity).into_bytes())
+                .checked(mod_sequence(known.mod_seq, 1)?);
+            if let Some(uids) = &known.known_uids {
+                command = known_set(command, uids)?;
+            }
+            if let Some((numbers, uids)) = &known.sequence_match {
+                command = known_set(known_set(command.open(), numbers)?, uids)?.close();
+            }
+            command = command.close();
+        }
+        Ok(command.close())
     }
 
     /// Send `CLOSE`: expunge without responses, unless read-only, and leave the mailbox.
@@ -448,6 +609,7 @@ impl Client {
                 StatusItem::Deleted => ("DELETED", self.has_capability("IMAP4rev2")),
                 StatusItem::Size => ("SIZE", self.offers("STATUS=SIZE")),
                 StatusItem::Recent => ("RECENT", !self.is_rev2()),
+                StatusItem::HighestModSeq => ("HIGHESTMODSEQ", self.condstore()),
             };
             if !offered {
                 return Err(ClientError::State("STATUS item not offered by the server"));
@@ -470,7 +632,68 @@ impl Client {
     ///
     /// [`Data::Fetch`]: crate::Data::Fetch
     pub fn fetch(&mut self, set: &str, attributes: &[FetchAttribute]) -> Result<Tag, ClientError> {
-        self.fetch_as(CommandKind::Fetch, set, attributes)
+        self.fetch_as(CommandKind::Fetch, set, attributes, None)
+    }
+
+    /// Send `FETCH` with `CHANGEDSINCE` (RFC 7162 section 3.1.4.1): only the messages that changed after
+    /// `mod_seq` are answered, each with its `MODSEQ`.
+    ///
+    /// # Errors
+    ///
+    /// As [`fetch`](Self::fetch); [`ClientError::State`] when the server has no `CONDSTORE` or the mailbox no
+    /// mod-sequences; [`ClientError::Command`] for a `mod_seq` of zero.
+    pub fn fetch_changed_since(
+        &mut self,
+        set: &str,
+        attributes: &[FetchAttribute],
+        mod_seq: u64,
+    ) -> Result<Tag, ClientError> {
+        self.fetch_as(CommandKind::Fetch, set, attributes, Some((mod_seq, false)))
+    }
+
+    /// Send `UID FETCH` with `CHANGEDSINCE`.
+    ///
+    /// # Errors
+    ///
+    /// As [`fetch_changed_since`](Self::fetch_changed_since).
+    pub fn uid_fetch_changed_since(
+        &mut self,
+        set: &str,
+        attributes: &[FetchAttribute],
+        mod_seq: u64,
+    ) -> Result<Tag, ClientError> {
+        self.fetch_as(
+            CommandKind::UidFetch,
+            set,
+            attributes,
+            Some((mod_seq, false)),
+        )
+    }
+
+    /// Send `UID FETCH` with `CHANGEDSINCE` and `VANISHED` (RFC 7162 section 3.2.6): as
+    /// [`uid_fetch_changed_since`](Self::uid_fetch_changed_since), and the UIDs of `set` that were expunged
+    /// since arrive first as [`Data::Vanished`](crate::Data::Vanished).
+    ///
+    /// # Errors
+    ///
+    /// As [`fetch_changed_since`](Self::fetch_changed_since), and [`ClientError::State`] before
+    /// [`enable_qresync`](Self::enable_qresync) was confirmed.
+    pub fn uid_fetch_vanished(
+        &mut self,
+        set: &str,
+        attributes: &[FetchAttribute],
+        mod_seq: u64,
+    ) -> Result<Tag, ClientError> {
+        self.alive()?;
+        if !self.enabled.qresync {
+            return Err(ClientError::State("QRESYNC is not enabled"));
+        }
+        self.fetch_as(
+            CommandKind::UidFetch,
+            set,
+            attributes,
+            Some((mod_seq, true)),
+        )
     }
 
     /// Send `UID FETCH`: [`fetch`](Self::fetch) with a set of UIDs.
@@ -483,7 +706,7 @@ impl Client {
         set: &str,
         attributes: &[FetchAttribute],
     ) -> Result<Tag, ClientError> {
-        self.fetch_as(CommandKind::UidFetch, set, attributes)
+        self.fetch_as(CommandKind::UidFetch, set, attributes, None)
     }
 
     /// Start a command that names messages, checking that `$` means something to the server.
@@ -514,6 +737,7 @@ impl Client {
         kind: CommandKind,
         set: &str,
         attributes: &[FetchAttribute],
+        changed_since: Option<(u64, bool)>,
     ) -> Result<Tag, ClientError> {
         let name = if kind == CommandKind::Fetch {
             "FETCH"
@@ -527,11 +751,25 @@ impl Client {
         if attributes.iter().any(FetchAttribute::is_binary) && !self.offers("BINARY") {
             return Err(ClientError::State("BINARY is not advertised"));
         }
+        if changed_since.is_some() || attributes.contains(&FetchAttribute::ModSeq) {
+            self.mod_sequences()?;
+        }
         command = command.open();
         for attribute in attributes {
             command = command.checked(attribute.wire()?);
         }
-        self.send(kind, &command.close(), None)
+        command = command.close();
+        if let Some((since, vanished)) = changed_since {
+            command = command
+                .open()
+                .atom("CHANGEDSINCE")?
+                .checked(mod_sequence(since, 1)?);
+            if vanished {
+                command = command.atom("VANISHED")?;
+            }
+            command = command.close();
+        }
+        self.send(kind, &command, None)
     }
 
     /// Send `STORE` to change the flags of messages. `silent` asks the server not to answer with the result.
@@ -546,7 +784,44 @@ impl Client {
         silent: bool,
         flags: &[&str],
     ) -> Result<Tag, ClientError> {
-        self.store_as(CommandKind::Store, set, action, silent, flags)
+        self.store_as(CommandKind::Store, set, action, silent, flags, None)
+    }
+
+    /// Send `STORE` with `UNCHANGEDSINCE` (RFC 7162 section 3.1.3): only the messages whose mod-sequence is at
+    /// most `mod_seq` are changed. The others are named by a [`Code::Modified`](crate::Code::Modified) in the
+    /// completion.
+    ///
+    /// # Errors
+    ///
+    /// As [`store`](Self::store); [`ClientError::State`] when the server has no `CONDSTORE` or the mailbox no
+    /// mod-sequences.
+    pub fn store_unchanged_since(
+        &mut self,
+        set: &str,
+        mod_seq: u64,
+        action: StoreAction,
+        silent: bool,
+        flags: &[&str],
+    ) -> Result<Tag, ClientError> {
+        let kind = CommandKind::Store;
+        self.store_as(kind, set, action, silent, flags, Some(mod_seq))
+    }
+
+    /// Send `UID STORE` with `UNCHANGEDSINCE`.
+    ///
+    /// # Errors
+    ///
+    /// As [`store_unchanged_since`](Self::store_unchanged_since).
+    pub fn uid_store_unchanged_since(
+        &mut self,
+        set: &str,
+        mod_seq: u64,
+        action: StoreAction,
+        silent: bool,
+        flags: &[&str],
+    ) -> Result<Tag, ClientError> {
+        let kind = CommandKind::UidStore;
+        self.store_as(kind, set, action, silent, flags, Some(mod_seq))
     }
 
     /// Send `UID STORE`.
@@ -561,7 +836,7 @@ impl Client {
         silent: bool,
         flags: &[&str],
     ) -> Result<Tag, ClientError> {
-        self.store_as(CommandKind::UidStore, set, action, silent, flags)
+        self.store_as(CommandKind::UidStore, set, action, silent, flags, None)
     }
 
     fn store_as(
@@ -571,6 +846,7 @@ impl Client {
         action: StoreAction,
         silent: bool,
         flags: &[&str],
+        unchanged_since: Option<u64>,
     ) -> Result<Tag, ClientError> {
         let name = if kind == CommandKind::Store {
             "STORE"
@@ -585,8 +861,16 @@ impl Client {
             (StoreAction::Remove, false) => "-FLAGS",
             (StoreAction::Remove, true) => "-FLAGS.SILENT",
         };
-        let command = self.message_command(kind, name, set)?.atom(item)?;
-        self.send(kind, &flag_list(command, flags)?, None)
+        let mut command = self.message_command(kind, name, set)?;
+        if let Some(since) = unchanged_since {
+            self.mod_sequences()?;
+            command = command
+                .open()
+                .atom("UNCHANGEDSINCE")?
+                .checked(mod_sequence(since, 0)?)
+                .close();
+        }
+        self.send(kind, &flag_list(command.atom(item)?, flags)?, None)
     }
 
     /// Send `COPY`. The new UIDs are in the completion's `COPYUID` code.
@@ -655,6 +939,9 @@ impl Client {
             key.needs(0, &mut needs)?;
         }
         self.in_selected(kind, kind == CommandKind::Search || needs.sequence)?;
+        if keys.iter().any(SearchKey::tests_mod_sequences) {
+            self.mod_sequences()?;
+        }
         if needs.saved && !self.offers("SEARCHRES") {
             return Err(ClientError::State("SEARCHRES is not advertised"));
         }

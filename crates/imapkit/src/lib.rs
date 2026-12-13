@@ -28,7 +28,7 @@ pub use mxkit_sasl as sasl;
 
 pub use client::{
     AppendOptions, Client, ClientError, CommandKind, Event, IDLE_RENEW_AFTER, Mailbox, MailboxName,
-    Reply, SearchResult, State, StatusItem, StoreAction, Tag, Transport,
+    Qresync, Reply, SearchResult, SelectOptions, State, StatusItem, StoreAction, Tag, Transport,
 };
 pub use command::{Command, CommandError, CommandLine, Encoding, NonSync};
 pub use error::{Error, Oversize};

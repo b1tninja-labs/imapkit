@@ -181,6 +181,8 @@ pub enum MessageData<'a> {
     Size(u64),
     /// `UID`.
     Uid(u32),
+    /// `MODSEQ` (RFC 7162 section 3.1.4.2).
+    ModSeq(u64),
     /// `ENVELOPE`.
     Envelope(Box<Envelope>),
     /// `BODY`: the structure without extension data.
@@ -270,6 +272,10 @@ impl FetchItem {
                 MessageData::InternalDate(string(value)?.ok_or(Error::Syntax("expected a date"))?)
             }
             b"RFC822.SIZE" => MessageData::Size(num(value)?),
+            b"MODSEQ" => match list(value)? {
+                [n] => MessageData::ModSeq(num(n)?),
+                _ => return Err(Error::Syntax("expected one mod-sequence")),
+            },
             b"UID" => MessageData::Uid(
                 u32::try_from(num(value)?)
                     .ok()

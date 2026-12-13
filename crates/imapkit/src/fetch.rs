@@ -52,6 +52,8 @@ pub enum FetchAttribute {
     Size,
     /// `UID`.
     Uid,
+    /// `MODSEQ` (RFC 7162 section 3.1.4.2), of `CONDSTORE`.
+    ModSeq,
     /// `BODY`, the structure without extension data.
     Body,
     /// `BODYSTRUCTURE`.
@@ -93,6 +95,7 @@ impl FetchAttribute {
             Self::InternalDate => out.push_str("INTERNALDATE"),
             Self::Size => out.push_str("RFC822.SIZE"),
             Self::Uid => out.push_str("UID"),
+            Self::ModSeq => out.push_str("MODSEQ"),
             Self::Body => out.push_str("BODY"),
             Self::BodyStructure => out.push_str("BODYSTRUCTURE"),
             Self::Section {
