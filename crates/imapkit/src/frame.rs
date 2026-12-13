@@ -231,6 +231,10 @@ impl Framer {
         self
     }
 
+    pub(crate) fn limits(&self) -> Limits {
+        self.limits
+    }
+
     /// Change the limits. Only between commands.
     pub(crate) fn set_limits(&mut self, limits: Limits) {
         self.limits = limits;

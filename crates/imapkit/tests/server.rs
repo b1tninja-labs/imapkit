@@ -545,6 +545,11 @@ fn what_cannot_be_skipped_ends_the_session_with_bye() {
         Err(ServerError::Wire(Error::TooLarge(Oversize::Total)))
     );
     assert!(sent(&mut server).contains("* BYE "));
+    // Before authentication the bound is the small one, whatever the configured limits are.
+    let mut server = in_state(State::NotAuthenticated);
+    let most = (16 * 1024 + (1 << 20)) / 8;
+    server.receive(&b"a NOOP\r\n".repeat(most)).unwrap();
+    assert!(server.receive(b"a NOOP\r\n").is_err());
 
     let bad = ServerConfig {
         capabilities: vec!["X\r\n* BYE".into()],

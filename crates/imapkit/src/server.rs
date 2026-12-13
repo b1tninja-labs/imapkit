@@ -29,7 +29,8 @@ pub struct ServerConfig {
     /// Take `LOGIN`, and the mechanisms that send the password or token itself, in clear text. RFC 9051
     /// section 6.2 requires TLS for passwords; this is for a test or a connection protected by other means.
     pub allow_cleartext_auth: bool,
-    /// The longest literal taken before authentication.
+    /// The longest literal taken before authentication. A whole command, or a `SASL` response, may then be
+    /// twice as long.
     pub preauth_literal: usize,
 }
 
@@ -326,7 +327,9 @@ impl Server {
             return Err(ServerError::PlaintextAfterStartTls);
         }
         self.framer.push(data);
-        let ahead = self.limits.total.saturating_add(self.limits.line);
+        // The limits of the moment: a client that has not authenticated may queue far less.
+        let now = self.framer.limits();
+        let ahead = now.total.saturating_add(now.line);
         if self.framer.buffered() > ahead {
             return Err(self.broken(Error::TooLarge(Oversize::Total)));
         }
