@@ -67,24 +67,6 @@ fn imap_command_append() {
 }
 
 #[test]
-#[ignore = "imap.response.envelope"]
-fn imap_response_envelope() {
-    unimplemented!();
-}
-
-#[test]
-#[ignore = "imap.response.bodystructure"]
-fn imap_response_bodystructure() {
-    unimplemented!();
-}
-
-#[test]
-#[ignore = "imap.response.binary"]
-fn imap_response_binary() {
-    unimplemented!();
-}
-
-#[test]
 #[ignore = "imap.frame.stream"]
 fn imap_frame_stream() {
     unimplemented!();

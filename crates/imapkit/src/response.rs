@@ -264,7 +264,7 @@ fn split_word(line: &[u8]) -> (&[u8], &[u8]) {
     (word, parts.next().unwrap_or(&[]))
 }
 
-fn lossy(text: &[u8]) -> String {
+pub(crate) fn lossy(text: &[u8]) -> String {
     String::from_utf8_lossy(text).into_owned()
 }
 

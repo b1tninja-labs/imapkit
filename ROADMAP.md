@@ -7,7 +7,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | Milestone | Content | Rows ok | Rows open |
 |---|---|---|---|
 | M1 | Wire grammar and client session | 50 | 0 |
-| M2 | Everyday mail against rev1 and rev2 servers | 1 | 15 |
+| M2 | Everyday mail against rev1 and rev2 servers | 4 | 12 |
 | M3 | Extensions | 0 | 10 |
 | M4 | Server side | 0 | 4 |
 
@@ -91,9 +91,9 @@ Mailbox names, the remaining base commands, typed message attributes and SASL.
 | [open] | `imap.command.search`: The client writes SEARCH keys with a charset. | RFC 9051 §6.4.4 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_search` |
 | [open] | `imap.command.close`: CLOSE, UNSELECT, EXAMINE and EXPUNGE move the session state as the RFC says. | RFC 9051 §6.4.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_close` |
 | [open] | `imap.command.append`: APPEND streams a message as a literal and reads APPENDUID. | RFC 9051 §6.3.12 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_append` |
-| [open] | `imap.response.envelope`: ENVELOPE and address lists are typed, groups included. | RFC 9051 §7.5.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_response_envelope` |
-| [open] | `imap.response.bodystructure`: BODY and BODYSTRUCTURE are typed, tolerating unknown extension data. | RFC 9051 §7.5.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_response_bodystructure` |
-| [open] | `imap.response.binary`: BINARY, BINARY.SIZE and literal8 results are typed. | RFC 9051 §7.5.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_response_binary` |
+| [ok] | `imap.response.envelope`: ENVELOPE and address lists are typed, groups included. | RFC 9051 §7.5.2 | `crates/imapkit/tests/message.rs::envelopes_and_address_groups_are_typed` |
+| [ok] | `imap.response.bodystructure`: BODY and BODYSTRUCTURE are typed, tolerating unknown extension data. | RFC 9051 §7.5.2 | `crates/imapkit/tests/message.rs::body_structures_are_typed_and_unknown_extension_data_is_kept` |
+| [ok] | `imap.response.binary`: BINARY, BINARY.SIZE and literal8 results are typed. | RFC 9051 §7.5.2 | `crates/imapkit/tests/message.rs::binary_sections_sizes_and_literal8_are_typed` |
 | [open] | `imap.frame.stream`: A large literal is delivered in pieces without holding it whole. | RFC 9051 §4.3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_frame_stream` |
 
 ## M3: Extensions

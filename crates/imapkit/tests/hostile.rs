@@ -1,6 +1,6 @@
 //! Garbage and truncation: whatever arrives, nothing panics and nothing grows without bound.
 
-use imapkit::{Client, CommandLine, FrameEvent, Framer, Limits, Response, Transport};
+use imapkit::{Client, CommandLine, Data, FrameEvent, Framer, Limits, Response, Transport};
 
 struct Xorshift(u64);
 
@@ -145,4 +145,63 @@ fn an_announced_literal_is_not_allocated_up_front() {
     framer.push(format!("* 1 FETCH (BODY[] {{{}}}\r\nabc", usize::MAX / 2).as_bytes());
     assert_eq!(framer.next_event(), Ok(None));
     assert_eq!(framer.buffered(), 0);
+}
+
+#[test]
+fn garbage_attributes_never_panic() {
+    const NAMES: &[&str] = &[
+        "ENVELOPE ",
+        "BODY ",
+        "BODYSTRUCTURE ",
+        "FLAGS ",
+        "UID ",
+        "BODY[1]<",
+        "BINARY[",
+        "BINARY.SIZE[1] ",
+    ];
+    const VALUES: &[&str] = &[
+        "(",
+        "(",
+        "(",
+        ")",
+        ")",
+        " ",
+        " ",
+        " ",
+        "NIL",
+        "\"a\"",
+        "1",
+        "\"TEXT\"",
+        "\"MESSAGE\"",
+        "\"RFC822\"",
+        "]",
+        "<",
+        ">",
+        ".",
+    ];
+    let limits = Limits::default();
+    let mut rng = Xorshift(0x0bad_5eed_0bad_5eed);
+    let mut typed = 0u32;
+    for _ in 0..30_000 {
+        let mut input = "* 1 FETCH (".to_string();
+        input.push_str(NAMES[rng.next(NAMES.len())]);
+        for _ in 0..rng.next(12) {
+            input.push_str(VALUES[rng.next(VALUES.len())]);
+        }
+        input.push_str(")\r\n");
+        let mut framer = Framer::responses(limits);
+        framer.push(input.as_bytes());
+        let Ok(Some(FrameEvent::Frame(frame))) = framer.next_event() else {
+            continue;
+        };
+        if let Ok(Response::Untagged(Data::Fetch { items, .. })) = Response::parse(&frame, &limits)
+        {
+            typed += items
+                .iter()
+                .map(|i| u32::from(i.data().is_ok()))
+                .sum::<u32>();
+        }
+    }
+    // Some of it is well formed, so the sweep reaches the success paths too.
+    assert!(typed > 100, "{typed}");
 }

@@ -13,6 +13,7 @@ mod client;
 mod command;
 mod error;
 mod frame;
+mod message;
 mod response;
 mod utf7;
 mod value;
@@ -21,6 +22,10 @@ pub use client::{Client, ClientError, CommandKind, Event, Mailbox, State, Transp
 pub use command::{Command, CommandError, CommandLine, Encoding, NonSync};
 pub use error::{Error, Oversize};
 pub use frame::{Frame, FrameEvent, Framer, Limits};
+pub use message::{
+    Address, AddressEntry, BodyStructure, Content, Disposition, Envelope, Extensions, MessageData,
+    Multipart, Parameters, PartKind, SinglePart,
+};
 pub use mxkit_core::LineError;
 pub use response::{
     Code, Data, Esearch, FetchItem, MailboxList, Response, Status, StatusLine, Tagged,
