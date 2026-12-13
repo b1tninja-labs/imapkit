@@ -10,10 +10,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use mxkit_core::base64;
-
 mod collect;
 mod commands;
+mod sasl;
 
 pub use collect::{Reply, SearchResult};
 pub use commands::{AppendOptions, MailboxName, StatusItem, StoreAction};
@@ -207,6 +206,11 @@ pub enum ClientError {
     Cleartext,
     /// `LOGIN` was not sent: the server advertises `LOGINDISABLED`.
     LoginDisabled,
+    /// `AUTHENTICATE` was not sent: the mechanism may negotiate a security layer, which would not be applied.
+    SecurityLayer,
+    /// A SASL mechanism refused to start, or did not accept the server's `OK`. In the second case the session
+    /// is over.
+    Sasl(mxkit_sasl::Error),
     /// Octets arrived in clear text after STARTTLS was accepted (RFC 9051 section 6.2.1). The session is over.
     PlaintextAfterStartTls,
 }
@@ -220,6 +224,8 @@ impl fmt::Display for ClientError {
             Self::State(what) => write!(f, "not allowed now: {what}"),
             Self::Cleartext => f.write_str("refusing to authenticate in clear text"),
             Self::LoginDisabled => f.write_str("LOGIN is disabled by the server"),
+            Self::SecurityLayer => f.write_str("the mechanism may negotiate a security layer"),
+            Self::Sasl(e) => write!(f, "authentication failed: {e}"),
             Self::PlaintextAfterStartTls => f.write_str("clear text after STARTTLS"),
         }
     }
@@ -239,7 +245,6 @@ impl From<CommandError> for ClientError {
     }
 }
 
-#[derive(Clone)]
 struct Pending {
     tag: Tag,
     kind: CommandKind,
@@ -261,6 +266,8 @@ struct Pending {
     mailbox: Vec<u8>,
     /// Whether an `ENABLE` was answered with `ENABLED IMAP4rev2`.
     enabled: bool,
+    /// The mechanism that answers the challenges of an `AUTHENTICATE`.
+    sasl: Option<sasl::Exchange>,
 }
 
 /// Where the session stands with `ENABLE IMAP4rev2`.
@@ -290,7 +297,6 @@ struct Upload {
 ///
 /// Give it what arrives with [`receive`](Self::receive), call [`poll`](Self::poll) until it returns
 /// `Ok(None)`, and send whatever [`take_output`](Self::take_output) yields. `Debug` shows no traffic.
-#[derive(Clone)]
 pub struct Client {
     framer: Framer,
     limits: Limits,
@@ -303,6 +309,7 @@ pub struct Client {
     /// The commands in flight, oldest first. Only the newest can be waiting for the server.
     pending: VecDeque<Pending>,
     enabling: Enabling,
+    sasl_error: Option<mxkit_sasl::Error>,
     output: Vec<u8>,
     tags: u64,
     stream_over: Option<usize>,
@@ -337,6 +344,7 @@ impl Client {
             mailbox: None,
             pending: VecDeque::new(),
             enabling: Enabling::Possible,
+            sasl_error: None,
             output: Vec::new(),
             tags: 0,
             stream_over: None,
@@ -521,67 +529,6 @@ impl Client {
         self.send(CommandKind::Login, &command, None)
     }
 
-    /// Send `AUTHENTICATE`. The mechanism's messages are the caller's, already in base64; an empty initial
-    /// response is `=`. Without `SASL-IR` the initial response is held for the server's first challenge
-    /// (RFC 4959 section 3). No SASL security layer is supported.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::Cleartext`] for `PLAIN` or `LOGIN` in clear text; [`ClientError::Command`] for a bad
-    /// mechanism name or an initial response that is not base64.
-    pub fn authenticate(
-        &mut self,
-        mechanism: &str,
-        initial: Option<&[u8]>,
-    ) -> Result<Tag, ClientError> {
-        self.admit(CommandKind::Authenticate, false)?;
-        if self.state != State::NotAuthenticated {
-            return Err(ClientError::State("AUTHENTICATE"));
-        }
-        let plaintext = ["PLAIN", "LOGIN"]
-            .iter()
-            .any(|m| mechanism.eq_ignore_ascii_case(m));
-        if plaintext && !self.tls && !self.allow_cleartext {
-            return Err(ClientError::Cleartext);
-        }
-        let mut command = Command::new("AUTHENTICATE")?.atom(mechanism)?;
-        let mut held = None;
-        if let Some(text) = initial {
-            if text != b"=" && (text.is_empty() || base64::decode(text).is_err()) {
-                return Err(ClientError::Command(CommandError::BadToken));
-            }
-            if self.has_capability("SASL-IR") || self.is_rev2() {
-                command = command.atom(&String::from_utf8_lossy(text))?;
-            } else if text == b"=" {
-                held = Some(Vec::new());
-            } else {
-                held = Some(text.to_vec());
-            }
-        }
-        self.send(CommandKind::Authenticate, &command, held)
-    }
-
-    /// Answer an [`Event::Challenge`] with a base64 line, possibly empty.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::State`] without a challenge; [`ClientError::Command`] when `line` is not base64.
-    pub fn respond(&mut self, line: &[u8]) -> Result<(), ClientError> {
-        if base64::decode(line).is_err() {
-            return Err(ClientError::Command(CommandError::BadToken));
-        }
-        self.answer(line)
-    }
-
-    /// Abandon the exchange with a `*` line (RFC 9051 section 6.2.2).
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::State`] without a challenge.
-    pub fn cancel(&mut self) -> Result<(), ClientError> {
-        self.answer(b"*")
-    }
-
     /// Send `LOGOUT`.
     ///
     /// # Errors
@@ -715,6 +662,7 @@ impl Client {
             held: 0,
             mailbox: Vec::new(),
             enabled: false,
+            sasl: None,
         });
         tag
     }
@@ -728,19 +676,6 @@ impl Client {
         }
         upload.announced = true;
         Some(p.tag)
-    }
-
-    fn answer(&mut self, line: &[u8]) -> Result<(), ClientError> {
-        self.alive()?;
-        match self.pending.back_mut() {
-            Some(p) if p.challenged => {
-                p.challenged = false;
-                self.output.extend_from_slice(line);
-                self.output.extend_from_slice(b"\r\n");
-                Ok(())
-            }
-            _ => Err(ClientError::State("no challenge to answer")),
-        }
     }
 
     fn learn(&mut self, capabilities: &[String]) {
@@ -820,6 +755,13 @@ impl Client {
             self.output.extend_from_slice(b"\r\n");
             return Ok(None);
         }
+        if let Some(exchange) = &mut p.sasl {
+            let line = exchange.line(&text)?;
+            self.sasl_error = exchange.abandoned();
+            self.output.extend(line);
+            self.output.extend_from_slice(b"\r\n");
+            return Ok(None);
+        }
         p.challenged = true;
         Ok(Some(Event::Challenge(text)))
     }
@@ -829,7 +771,7 @@ impl Client {
             .pending
             .iter()
             .position(|p| alloc::format!("{}", p.tag) == response.tag);
-        let Some(p) = found.and_then(|i| self.pending.remove(i)) else {
+        let Some(mut p) = found.and_then(|i| self.pending.remove(i)) else {
             return Err(ClientError::Protocol("response for no command in progress"));
         };
         let mut line = response.line;
@@ -846,6 +788,12 @@ impl Client {
         if let Some(Code::Capability(c)) = &line.code {
             self.capabilities = Some(c.clone());
             capabilities_seen = true;
+        }
+        if let Some(exchange) = p.sasl.as_mut().filter(|_| ok) {
+            if let Err(e) = exchange.succeeded() {
+                self.sasl_error = Some(e);
+                return Err(ClientError::Sasl(e));
+            }
         }
         // After a BYE the session stays over, whatever the completion says.
         let ended = self.state == State::Logout;

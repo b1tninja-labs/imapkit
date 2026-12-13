@@ -7,7 +7,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | Milestone | Content | Rows ok | Rows open |
 |---|---|---|---|
 | M1 | Wire grammar and client session | 50 | 0 |
-| M2 | Everyday mail against rev1 and rev2 servers | 14 | 2 |
+| M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 0 | 10 |
 | M4 | Server side | 0 | 4 |
 
@@ -81,8 +81,8 @@ Mailbox names, the remaining base commands, typed message attributes and SASL.
 |---|---|---|---|
 | [ok] | `imap.name.utf7`: Mailbox names are converted to and from modified UTF-7, refusing superfluous shifts and encoded ASCII. | RFC 9051 §A.1 | `crates/imapkit/tests/name.rs::modified_utf7_is_converted_both_ways_and_only_in_its_canonical_form` |
 | [ok] | `imap.enable.rev2`: The client sends ENABLE IMAP4rev2 when both revisions are advertised and then uses UTF-8 names. | RFC 9051 §6.3.1 | `crates/imapkit/tests/client.rs::enable_rev2_is_sent_to_a_server_of_both_revisions_and_names_become_utf8` |
-| [open] | `imap.auth.sasl`: Mechanisms of mxkit-sasl drive AUTHENTICATE, the success data included. | RFC 9051 §6.2.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_auth_sasl` |
-| [open] | `imap.auth.sasl-layer`: A mechanism that negotiates a security layer is refused. | RFC 9051 §6.2.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_auth_sasl_layer` |
+| [ok] | `imap.auth.sasl`: Mechanisms of mxkit-sasl drive AUTHENTICATE, the success data included. | RFC 9051 §6.2.2 | `crates/imapkit/tests/client.rs::sasl_mechanisms_drive_authenticate_and_check_the_success_data` |
+| [ok] | `imap.auth.sasl-layer`: A mechanism that negotiates a security layer is refused. | RFC 9051 §6.2.2 | `crates/imapkit/tests/client.rs::a_mechanism_with_a_security_layer_is_refused` |
 | [ok] | `imap.client.pipeline`: Several commands are in flight, and the ambiguous combinations are refused. | RFC 9051 §5.5 | `crates/imapkit/tests/client.rs::several_commands_are_in_flight_and_ambiguous_ones_are_refused` |
 | [ok] | `imap.command.list`: The client sends LIST with a reference and a pattern and collects the responses. | RFC 9051 §6.3.9 | `crates/imapkit/tests/client.rs::list_is_sent_and_its_responses_collected` |
 | [ok] | `imap.command.status`: The client sends STATUS and types its answer. | RFC 9051 §6.3.11 | `crates/imapkit/tests/client.rs::status_is_sent_and_its_answer_typed` |

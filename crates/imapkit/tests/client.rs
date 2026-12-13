@@ -1,10 +1,15 @@
 //! The client session against scripted transcripts, mostly the RFCs' examples.
 
+use imapkit::sasl::{
+    self, ClientMechanism, ExternalClient, MIN_ITERATIONS, PlainClient, ScramClient,
+    ScramCredentials, ScramHash, ScramMechanism, ScramServer,
+};
 use imapkit::{
     AppendOptions, Client, ClientError, Code, CommandError, CommandKind, Data, Date, DateTime,
     Error, Event, FetchAttribute, Limits, Partial, Reply, SearchKey, Section, SectionText, State,
     Status, StatusItem, StoreAction, Tag, Transport,
 };
+use mxkit_core::base64;
 
 /// Hand the client `server` and collect what it reports.
 fn feed(client: &mut Client, server: &str) -> Vec<Event> {
@@ -1228,4 +1233,222 @@ fn append_streams_the_message_and_reads_appenduid() {
     late.date.as_mut().unwrap().hour = 24;
     assert_eq!(c.append("a", &late, 1), Err(bad));
     assert_eq!(sent(&mut c), "");
+}
+
+/// A SCRAM server in memory, for user `user` with password `pencil`.
+struct Peer(ScramServer);
+
+impl Peer {
+    fn new() -> Self {
+        Self(
+            ScramServer::new(
+                ScramMechanism::from_name("SCRAM-SHA-256").unwrap(),
+                "servernonce0123456789",
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Run the exchange from the client's first message to the server's last, which is returned.
+    fn exchange(&mut self, c: &mut Client, first: &str) -> String {
+        self.0
+            .client_first(&base64::decode(first.as_bytes()).unwrap())
+            .unwrap();
+        let salt = b"0123456789abcdef";
+        let keys =
+            ScramCredentials::derive(ScramHash::Sha256, "pencil", salt, MIN_ITERATIONS).unwrap();
+        let challenge = base64::encode(&self.0.server_first(&keys).unwrap());
+        assert_eq!(feed(c, &format!("+ {challenge}\r\n")), []);
+        let last = sent(c);
+        let last = base64::decode(last.trim_end().as_bytes()).unwrap();
+        base64::encode(&self.0.client_final(&last).unwrap())
+    }
+}
+
+fn scram() -> ScramClient {
+    ScramClient::new(ScramHash::Sha256, "user", "pencil", "clientnonce0123456789").unwrap()
+}
+
+#[test]
+fn sasl_mechanisms_drive_authenticate_and_check_the_success_data() {
+    // With SASL-IR the first message travels with the command; without, it answers an empty challenge.
+    for ir in [true, false] {
+        let caps = if ir { "IMAP4rev1 SASL-IR" } else { "IMAP4rev1" };
+        let mut c = tls(caps);
+        let tag = c.authenticate_sasl(scram()).unwrap();
+        let mut line = sent(&mut c);
+        if !ir {
+            assert_eq!(line, "A1 AUTHENTICATE SCRAM-SHA-256\r\n");
+            feed(&mut c, "+ \r\n");
+            line = sent(&mut c);
+        }
+        let first = line.trim_end().rsplit(' ').next().unwrap();
+        let proof = Peer::new().exchange(&mut c, first);
+        // The success data is a challenge in IMAP, answered with an empty line.
+        assert_eq!(feed(&mut c, &format!("+ {proof}\r\n")), []);
+        assert_eq!(sent(&mut c), "\r\n");
+        let events = feed(&mut c, &format!("{tag} OK done\r\n"));
+        assert_eq!(completed(&events), (CommandKind::Authenticate, Status::Ok));
+        assert_eq!(c.state(), State::Authenticated);
+        assert_eq!(c.sasl_error(), None);
+    }
+    // PLAIN and an empty EXTERNAL identity.
+    let mut c = tls("IMAP4rev2");
+    c.authenticate_sasl(PlainClient::new("", "user", "pencil").unwrap())
+        .unwrap();
+    assert_eq!(sent(&mut c), "A1 AUTHENTICATE PLAIN AHVzZXIAcGVuY2ls\r\n");
+    feed(&mut c, "A1 NO [AUTHENTICATIONFAILED] no\r\n");
+    assert_eq!(c.state(), State::NotAuthenticated);
+    c.authenticate_sasl(ExternalClient::new("").unwrap())
+        .unwrap();
+    assert_eq!(sent(&mut c), "A2 AUTHENTICATE EXTERNAL =\r\n");
+    feed(&mut c, "A2 OK in\r\n");
+    assert_eq!(c.state(), State::Authenticated);
+
+    let mut c = client(Transport::Cleartext, "* OK hi\r\n");
+    assert_eq!(
+        c.authenticate_sasl(PlainClient::new("", "user", "pencil").unwrap()),
+        Err(ClientError::Cleartext)
+    );
+    assert_eq!(sent(&mut c), "");
+}
+
+#[test]
+fn a_server_that_cannot_prove_itself_is_not_believed() {
+    // RFC 5802 section 5: an OK without the server's signature, or with a wrong one, is a failure.
+    let started = || {
+        let mut c = tls("IMAP4rev2");
+        c.authenticate_sasl(scram()).unwrap();
+        let line = sent(&mut c);
+        let first = line.trim_end().rsplit(' ').next().unwrap().to_string();
+        let proof = Peer::new().exchange(&mut c, &first);
+        (c, proof)
+    };
+    let (mut c, _) = started();
+    let signature = ClientError::Sasl(sasl::Error::ServerSignature);
+    assert_eq!(fails(&mut c, "A1 OK trust me\r\n"), signature);
+    assert_eq!(c.state(), State::NotAuthenticated);
+    assert_eq!(c.noop(), Err(signature));
+
+    let forged = base64::encode(format!("v={}", base64::encode(&[0; 32])).as_bytes());
+    let (mut c, _) = started();
+    feed(&mut c, &format!("+ {forged}\r\n"));
+    assert_eq!(sent(&mut c), "*\r\n");
+    assert_eq!(c.sasl_error(), Some(sasl::Error::ServerSignature));
+    assert_eq!(fails(&mut c, "A1 OK anyway\r\n"), signature);
+
+    // A server that accepts the cancellation leaves a session that can try again.
+    let (mut c, _) = started();
+    feed(&mut c, &format!("+ {forged}\r\n"));
+    let _ = sent(&mut c);
+    let events = feed(&mut c, "A1 BAD cancelled\r\n");
+    assert_eq!(completed(&events), (CommandKind::Authenticate, Status::Bad));
+    assert_eq!(c.sasl_error(), Some(sasl::Error::ServerSignature));
+    c.authenticate_sasl(scram()).unwrap();
+    assert_eq!(c.sasl_error(), None);
+
+    // Challenges that are no base64, or that never end.
+    for challenge in ["@@@@", "AAA", "cj14"] {
+        let mut c = tls("IMAP4rev2");
+        c.authenticate_sasl(scram()).unwrap();
+        let _ = sent(&mut c);
+        feed(&mut c, &format!("+ {challenge}\r\n"));
+        assert_eq!(sent(&mut c), "*\r\n", "{challenge}");
+        assert!(c.sasl_error().is_some());
+        assert_eq!(
+            fails(&mut c, "+ more\r\n"),
+            ClientError::Protocol("unexpected continuation")
+        );
+    }
+    let mut c = tls("IMAP4rev2");
+    c.authenticate_sasl(Endless).unwrap();
+    let _ = sent(&mut c);
+    for _ in 0..8 {
+        feed(&mut c, "+ \r\n");
+        assert_eq!(sent(&mut c), "eA==\r\n");
+    }
+    feed(&mut c, "+ \r\n");
+    assert_eq!(sent(&mut c), "*\r\n");
+}
+
+/// A mechanism that answers every challenge, under a name that is allowed.
+struct Endless;
+
+impl ClientMechanism for Endless {
+    fn name(&self) -> &'static str {
+        "ANONYMOUS"
+    }
+
+    fn initial_response(&mut self) -> Result<Option<sasl::Secret>, sasl::Error> {
+        Ok(None)
+    }
+
+    fn respond(&mut self, _: &[u8]) -> Result<sasl::Secret, sasl::Error> {
+        ExternalClient::new("x")?
+            .initial_response()?
+            .ok_or(sasl::Error::Unexpected)
+    }
+
+    fn success(&mut self, _: Option<&[u8]>) -> Result<(), sasl::Error> {
+        Ok(())
+    }
+}
+
+/// A mechanism that names itself anything.
+struct Named(&'static str);
+
+impl ClientMechanism for Named {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn initial_response(&mut self) -> Result<Option<sasl::Secret>, sasl::Error> {
+        Err(sasl::Error::Unexpected)
+    }
+
+    fn respond(&mut self, _: &[u8]) -> Result<sasl::Secret, sasl::Error> {
+        Err(sasl::Error::Unexpected)
+    }
+
+    fn success(&mut self, _: Option<&[u8]>) -> Result<(), sasl::Error> {
+        Err(sasl::Error::Unexpected)
+    }
+}
+
+#[test]
+fn a_mechanism_with_a_security_layer_is_refused() {
+    let mut c = tls("IMAP4rev2 AUTH=GSSAPI");
+    for name in [
+        "GSSAPI",
+        "DIGEST-MD5",
+        "NTLM",
+        "GSS-SPNEGO",
+        "SRP",
+        "OTHER",
+        "SCRAM",
+        "PLAINX",
+    ] {
+        assert_eq!(
+            c.authenticate(name, None),
+            Err(ClientError::SecurityLayer),
+            "{name}"
+        );
+        assert_eq!(
+            c.authenticate_sasl(Named(name)),
+            Err(ClientError::SecurityLayer),
+            "{name}"
+        );
+    }
+    assert_eq!(sent(&mut c), "");
+    // What gives the password away waits for TLS.
+    let mut clear = client(Transport::Cleartext, "* OK hi\r\n");
+    for name in ["PLAIN", "LOGIN", "OAUTHBEARER", "xoauth2"] {
+        assert_eq!(clear.authenticate(name, None), Err(ClientError::Cleartext));
+    }
+    // The allowed ones reach the mechanism.
+    assert_eq!(
+        c.authenticate_sasl(Named("SCRAM-SHA-1-PLUS")),
+        Err(ClientError::Sasl(sasl::Error::Unexpected))
+    );
+    c.authenticate("cram-md5", None).unwrap();
 }

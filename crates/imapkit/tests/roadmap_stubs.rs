@@ -1,18 +1,6 @@
 //! One ignored stub for every open row of `ROADMAP.md`.
 
 #[test]
-#[ignore = "imap.auth.sasl"]
-fn imap_auth_sasl() {
-    unimplemented!();
-}
-
-#[test]
-#[ignore = "imap.auth.sasl-layer"]
-fn imap_auth_sasl_layer() {
-    unimplemented!();
-}
-
-#[test]
 #[ignore = "imap.ext.idle"]
 fn imap_ext_idle() {
     unimplemented!();

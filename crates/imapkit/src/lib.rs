@@ -20,6 +20,9 @@ mod search;
 mod utf7;
 mod value;
 
+/// The SASL mechanisms that [`Client::authenticate_sasl`] drives.
+pub use mxkit_sasl as sasl;
+
 pub use client::{
     AppendOptions, Client, ClientError, CommandKind, Event, Mailbox, MailboxName, Reply,
     SearchResult, State, StatusItem, StoreAction, Tag, Transport,

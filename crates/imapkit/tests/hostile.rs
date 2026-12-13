@@ -1,5 +1,6 @@
 //! Garbage and truncation: whatever arrives, nothing panics and nothing grows without bound.
 
+use imapkit::sasl::{ScramClient, ScramHash};
 use imapkit::{
     Client, CommandLine, Data, FrameEvent, Framer, Limits, Response, StatusItem, Transport,
 };
@@ -131,6 +132,14 @@ fn garbage_never_panics() {
         let _ = client.poll();
         let _ = client.list("", "*");
         let _ = client.status("x", &[StatusItem::Messages]);
+        let _ = client.receive(&input);
+        while let Ok(Some(_)) = client.poll() {}
+        // And with a SASL exchange under way.
+        let mut client = Client::new(Transport::Tls, limits);
+        let _ = client.receive(b"* OK [CAPABILITY IMAP4rev2] x\r\n");
+        let _ = client.poll();
+        let scram = ScramClient::new(ScramHash::Sha256, "user", "pencil", "clientnonce0123456789");
+        let _ = client.authenticate_sasl(scram.unwrap());
         let _ = client.receive(&input);
         while let Ok(Some(_)) = client.poll() {}
     }

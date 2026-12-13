@@ -3,12 +3,25 @@
 version = 4
 
 [[package]]
+name = "cryptokit"
+version = "0.1.0"
+
+[[package]]
 name = "imapkit"
 version = "0.1.0"
 dependencies = [
  "mxkit-core",
+ "mxkit-sasl",
 ]
 
 [[package]]
 name = "mxkit-core"
 version = "0.1.0"
+
+[[package]]
+name = "mxkit-sasl"
+version = "0.1.0"
+dependencies = [
+ "cryptokit",
+ "mxkit-core",
+]
