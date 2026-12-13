@@ -1,0 +1,644 @@
+//! The commands of the authenticated and selected states (RFC 9051 sections 6.3 and 6.4).
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use super::{Client, ClientError, CommandKind, Enabling, Mailbox, State, Tag, Upload};
+use crate::command::{Command, CommandError, NonSync};
+use crate::fetch::FetchAttribute;
+use crate::search::{DateTime, Needs, SearchKey};
+use crate::utf7::{NameError, decode_mailbox_name, encode_mailbox_name};
+
+/// A mailbox name given to a command.
+///
+/// A `&str` is the name as a person reads it, and goes on the wire as the session's revision asks: modified
+/// UTF-7 for `IMAP4rev1`, UTF-8 for `IMAP4rev2`. Octets, such as the `name` of a [`MailboxList`], go as they
+/// are.
+///
+/// [`MailboxList`]: crate::MailboxList
+#[derive(Debug, Clone, Copy)]
+pub struct MailboxName<'a>(Form<'a>);
+
+#[derive(Debug, Clone, Copy)]
+enum Form<'a> {
+    Name(&'a str),
+    Wire(&'a [u8]),
+}
+
+impl<'a> From<&'a str> for MailboxName<'a> {
+    fn from(name: &'a str) -> Self {
+        Self(Form::Name(name))
+    }
+}
+
+impl<'a> From<&'a String> for MailboxName<'a> {
+    fn from(name: &'a String) -> Self {
+        Self(Form::Name(name))
+    }
+}
+
+impl<'a> From<&'a [u8]> for MailboxName<'a> {
+    fn from(wire: &'a [u8]) -> Self {
+        Self(Form::Wire(wire))
+    }
+}
+
+impl<'a, const N: usize> From<&'a [u8; N]> for MailboxName<'a> {
+    fn from(wire: &'a [u8; N]) -> Self {
+        Self(Form::Wire(wire))
+    }
+}
+
+impl<'a> From<&'a Vec<u8>> for MailboxName<'a> {
+    fn from(wire: &'a Vec<u8>) -> Self {
+        Self(Form::Wire(wire))
+    }
+}
+
+/// A data item of a `STATUS` command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusItem {
+    /// `MESSAGES`.
+    Messages,
+    /// `UIDNEXT`.
+    UidNext,
+    /// `UIDVALIDITY`.
+    UidValidity,
+    /// `UNSEEN`.
+    Unseen,
+    /// `DELETED`, of `IMAP4rev2`.
+    Deleted,
+    /// `SIZE`, of `IMAP4rev2` or `STATUS=SIZE`.
+    Size,
+    /// `RECENT`, of `IMAP4rev1`.
+    Recent,
+}
+
+/// What `STORE` does with the flags given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoreAction {
+    /// Replace the flags.
+    Replace,
+    /// Add to them.
+    Add,
+    /// Remove from them.
+    Remove,
+}
+
+/// What `APPEND` says about a message besides its octets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AppendOptions {
+    /// Flags to set, such as `\Seen`.
+    pub flags: Vec<String>,
+    /// The internal date; the server's time when `None`.
+    pub date: Option<DateTime>,
+}
+
+/// Add a parenthesized flag list. `\Recent` is the server's alone (RFC 3501 section 2.3.2).
+fn flag_list(command: Command, flags: &[impl AsRef<str>]) -> Result<Command, CommandError> {
+    flags
+        .iter()
+        .try_fold(command.open(), |c, flag| {
+            let flag = flag.as_ref();
+            if flag.eq_ignore_ascii_case("\\Recent") {
+                return Err(CommandError::BadToken);
+            }
+            c.atom(flag)
+        })
+        .map(Command::close)
+}
+
+impl Client {
+    /// The name in `wire` as a person reads it: the reverse of what a `&str` [`MailboxName`] is written as.
+    ///
+    /// # Errors
+    ///
+    /// [`NameError`] when a rev1 server's name is not modified UTF-7, or a rev2 server's is not UTF-8.
+    pub fn mailbox_name(&self, wire: &[u8]) -> Result<String, NameError> {
+        if !self.is_rev2() {
+            return decode_mailbox_name(wire);
+        }
+        let name = core::str::from_utf8(wire).map_err(|_| NameError::Octet)?;
+        if name.contains(['\0', '\r', '\n']) {
+            return Err(NameError::ForbiddenCharacter);
+        }
+        Ok(name.into())
+    }
+
+    fn wire_name(&self, name: MailboxName<'_>) -> Result<Vec<u8>, ClientError> {
+        match name.0 {
+            Form::Wire(wire) if !wire.is_ascii() && !self.is_rev2() => {
+                Err(ClientError::State("non-ASCII mailbox name for IMAP4rev1"))
+            }
+            Form::Wire(wire) => Ok(wire.to_vec()),
+            Form::Name(name) => {
+                let forbidden = ClientError::Command(CommandError::ForbiddenOctet);
+                if name.contains(['\0', '\r', '\n']) {
+                    Err(forbidden)
+                } else if self.is_rev2() {
+                    Ok(name.as_bytes().to_vec())
+                } else if self.capabilities.is_none() && (!name.is_ascii() || name.contains('&')) {
+                    // Which form the server reads is not known yet.
+                    Err(ClientError::State(
+                        "ask for CAPABILITY before using that name",
+                    ))
+                } else {
+                    encode_mailbox_name(name)
+                        .map(String::into_bytes)
+                        .map_err(|_| forbidden)
+                }
+            }
+        }
+    }
+
+    /// Whether the server has what `IMAP4rev2` folded in: it advertises rev2 or the extension's own name.
+    fn offers(&self, extension: &str) -> bool {
+        self.has_capability("IMAP4rev2") || self.has_capability(extension)
+    }
+
+    /// Admit a command of the authenticated or selected state.
+    fn in_authenticated(&self, kind: CommandKind) -> Result<(), ClientError> {
+        self.admit(kind, false)?;
+        if !matches!(self.state, State::Authenticated | State::Selected) {
+            return Err(ClientError::State("not authenticated"));
+        }
+        Ok(())
+    }
+
+    /// Admit a command of the selected state.
+    fn in_selected(&self, kind: CommandKind, sequence: bool) -> Result<(), ClientError> {
+        self.admit(kind, sequence)?;
+        if self.state != State::Selected {
+            return Err(ClientError::State("no mailbox is selected"));
+        }
+        Ok(())
+    }
+
+    /// Send `NOOP`, which lets the server report changes.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when a command cannot be sent now.
+    pub fn noop(&mut self) -> Result<Tag, ClientError> {
+        self.admit(CommandKind::Noop, false)?;
+        self.send(CommandKind::Noop, &Command::new("NOOP")?, None)
+    }
+
+    /// Send `ENABLE IMAP4rev2` when the server advertises both revisions, after which names and strings are
+    /// UTF-8 (RFC 9051 section 6.3.1). `Ok(None)` sends nothing: the server speaks only one revision, or rev2
+    /// is already on. Call it after authentication and before the first `SELECT`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] outside the authenticated state, once a mailbox was selected, or while the
+    /// capabilities are unknown.
+    pub fn enable_rev2(&mut self) -> Result<Option<Tag>, ClientError> {
+        self.admit(CommandKind::Enable, false)?;
+        if self.state != State::Authenticated || self.enabling == Enabling::TooLate {
+            return Err(ClientError::State("ENABLE"));
+        }
+        if self.capabilities.is_none() {
+            return Err(ClientError::State("ask for CAPABILITY before ENABLE"));
+        }
+        let both = self.has_capability("IMAP4rev1") && self.has_capability("IMAP4rev2");
+        if !both || self.enabling == Enabling::Rev2 {
+            return Ok(None);
+        }
+        let command = Command::new("ENABLE")?.atom("IMAP4rev2")?;
+        self.send(CommandKind::Enable, &command, None).map(Some)
+    }
+
+    /// Send `SELECT`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] before authentication, and for a name this session cannot write;
+    /// [`ClientError::Command`] for CR, LF or NUL.
+    pub fn select<'a>(&mut self, mailbox: impl Into<MailboxName<'a>>) -> Result<Tag, ClientError> {
+        self.open_mailbox(CommandKind::Select, "SELECT", mailbox.into())
+    }
+
+    /// Send `EXAMINE`: `SELECT` read-only.
+    ///
+    /// # Errors
+    ///
+    /// As [`select`](Self::select).
+    pub fn examine<'a>(&mut self, mailbox: impl Into<MailboxName<'a>>) -> Result<Tag, ClientError> {
+        self.open_mailbox(CommandKind::Examine, "EXAMINE", mailbox.into())
+    }
+
+    fn open_mailbox(
+        &mut self,
+        kind: CommandKind,
+        name: &str,
+        mailbox: MailboxName<'_>,
+    ) -> Result<Tag, ClientError> {
+        self.in_authenticated(kind)?;
+        let command = Command::new(name)?.astring(&self.wire_name(mailbox)?)?;
+        let tag = self.send(kind, &command, None)?;
+        self.mailbox = Some(Mailbox::default());
+        if self.enabling == Enabling::Possible {
+            self.enabling = Enabling::TooLate;
+        }
+        // RFC 9051 section 6.3.2: a failing SELECT leaves nothing selected, so nothing is from here on.
+        self.state = State::Authenticated;
+        Ok(tag)
+    }
+
+    /// Send `CLOSE`: expunge without responses, unless read-only, and leave the mailbox.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] without a selected mailbox or with a command in progress.
+    pub fn close(&mut self) -> Result<Tag, ClientError> {
+        self.in_selected(CommandKind::Close, false)?;
+        self.send(CommandKind::Close, &Command::new("CLOSE")?, None)
+    }
+
+    /// Send `UNSELECT`: leave the mailbox and expunge nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`close`](Self::close), and when the server has neither `UNSELECT` nor `IMAP4rev2`.
+    pub fn unselect(&mut self) -> Result<Tag, ClientError> {
+        self.in_selected(CommandKind::Unselect, false)?;
+        if !self.offers("UNSELECT") {
+            return Err(ClientError::State("UNSELECT is not advertised"));
+        }
+        self.send(CommandKind::Unselect, &Command::new("UNSELECT")?, None)
+    }
+
+    /// Send `EXPUNGE`: remove the messages flagged `\Deleted`, with a response for each.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] without a selected mailbox or when a command cannot be sent now.
+    pub fn expunge(&mut self) -> Result<Tag, ClientError> {
+        self.in_selected(CommandKind::Expunge, false)?;
+        self.send(CommandKind::Expunge, &Command::new("EXPUNGE")?, None)
+    }
+
+    /// Send `LIST` with a reference and a pattern, in which `*` matches anything and `%` anything but the
+    /// hierarchy delimiter. The mailboxes come back together in the completion's [`Reply::List`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when a command cannot be sent now or a name cannot be written.
+    ///
+    /// [`Reply::List`]: crate::Reply::List
+    pub fn list<'a, 'b>(
+        &mut self,
+        reference: impl Into<MailboxName<'a>>,
+        pattern: impl Into<MailboxName<'b>>,
+    ) -> Result<Tag, ClientError> {
+        self.in_authenticated(CommandKind::List)?;
+        let command = Command::new("LIST")?
+            .astring(&self.wire_name(reference.into())?)?
+            .astring(&self.wire_name(pattern.into())?)?;
+        self.send(CommandKind::List, &command, None)
+    }
+
+    /// Send `STATUS`. The answer is the completion's [`Reply::Status`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] for an item the server does not offer, or a second `STATUS` of a mailbox already
+    /// being asked about; [`ClientError::Command`] for no items.
+    ///
+    /// [`Reply::Status`]: crate::Reply::Status
+    pub fn status<'a>(
+        &mut self,
+        mailbox: impl Into<MailboxName<'a>>,
+        items: &[StatusItem],
+    ) -> Result<Tag, ClientError> {
+        self.in_authenticated(CommandKind::Status)?;
+        if items.is_empty() {
+            return Err(CommandError::BadToken.into());
+        }
+        let name = self.wire_name(mailbox.into())?;
+        if self
+            .pending
+            .iter()
+            .any(|p| p.kind == CommandKind::Status && p.mailbox == name)
+        {
+            return Err(ClientError::State("STATUS of that mailbox is in progress"));
+        }
+        let mut command = Command::new("STATUS")?.astring(&name)?.open();
+        for item in items {
+            let (atom, offered) = match item {
+                StatusItem::Messages => ("MESSAGES", true),
+                StatusItem::UidNext => ("UIDNEXT", true),
+                StatusItem::UidValidity => ("UIDVALIDITY", true),
+                StatusItem::Unseen => ("UNSEEN", true),
+                StatusItem::Deleted => ("DELETED", self.has_capability("IMAP4rev2")),
+                StatusItem::Size => ("SIZE", self.offers("STATUS=SIZE")),
+                StatusItem::Recent => ("RECENT", !self.is_rev2()),
+            };
+            if !offered {
+                return Err(ClientError::State("STATUS item not offered by the server"));
+            }
+            command = command.atom(atom)?;
+        }
+        let tag = self.send(CommandKind::Status, &command.close(), None)?;
+        if let Some(p) = self.pending.back_mut() {
+            p.mailbox = name;
+        }
+        Ok(tag)
+    }
+
+    /// Send `FETCH` for the messages with these sequence numbers. Each arrives as [`Data::Fetch`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when a command cannot be sent now, for a bad set or attribute, or for `BINARY` without
+    /// the extension.
+    ///
+    /// [`Data::Fetch`]: crate::Data::Fetch
+    pub fn fetch(&mut self, set: &str, attributes: &[FetchAttribute]) -> Result<Tag, ClientError> {
+        self.fetch_as(CommandKind::Fetch, set, attributes)
+    }
+
+    /// Send `UID FETCH`: [`fetch`](Self::fetch) with a set of UIDs.
+    ///
+    /// # Errors
+    ///
+    /// As [`fetch`](Self::fetch).
+    pub fn uid_fetch(
+        &mut self,
+        set: &str,
+        attributes: &[FetchAttribute],
+    ) -> Result<Tag, ClientError> {
+        self.fetch_as(CommandKind::UidFetch, set, attributes)
+    }
+
+    /// Start a command that names messages, checking that `$` means something to the server.
+    fn message_command(
+        &self,
+        kind: CommandKind,
+        name: &str,
+        set: &str,
+    ) -> Result<Command, ClientError> {
+        let uid = matches!(
+            kind,
+            CommandKind::UidFetch | CommandKind::UidStore | CommandKind::UidCopy
+        );
+        // `$` is the saved result, not sequence numbers.
+        self.in_selected(kind, !uid && set != "$")?;
+        if set == "$" && !self.offers("SEARCHRES") {
+            return Err(ClientError::State("SEARCHRES is not advertised"));
+        }
+        Ok(Command::new(name)?.sequence_set(set)?)
+    }
+
+    fn fetch_as(
+        &mut self,
+        kind: CommandKind,
+        set: &str,
+        attributes: &[FetchAttribute],
+    ) -> Result<Tag, ClientError> {
+        let name = if kind == CommandKind::Fetch {
+            "FETCH"
+        } else {
+            "UID FETCH"
+        };
+        let mut command = self.message_command(kind, name, set)?;
+        if attributes.is_empty() {
+            return Err(CommandError::BadToken.into());
+        }
+        if attributes.iter().any(FetchAttribute::is_binary) && !self.offers("BINARY") {
+            return Err(ClientError::State("BINARY is not advertised"));
+        }
+        command = command.open();
+        for attribute in attributes {
+            command = command.checked(attribute.wire()?);
+        }
+        self.send(kind, &command.close(), None)
+    }
+
+    /// Send `STORE` to change the flags of messages. `silent` asks the server not to answer with the result.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when a command cannot be sent now, or for a bad set or flag.
+    pub fn store(
+        &mut self,
+        set: &str,
+        action: StoreAction,
+        silent: bool,
+        flags: &[&str],
+    ) -> Result<Tag, ClientError> {
+        self.store_as(CommandKind::Store, set, action, silent, flags)
+    }
+
+    /// Send `UID STORE`.
+    ///
+    /// # Errors
+    ///
+    /// As [`store`](Self::store).
+    pub fn uid_store(
+        &mut self,
+        set: &str,
+        action: StoreAction,
+        silent: bool,
+        flags: &[&str],
+    ) -> Result<Tag, ClientError> {
+        self.store_as(CommandKind::UidStore, set, action, silent, flags)
+    }
+
+    fn store_as(
+        &mut self,
+        kind: CommandKind,
+        set: &str,
+        action: StoreAction,
+        silent: bool,
+        flags: &[&str],
+    ) -> Result<Tag, ClientError> {
+        let name = if kind == CommandKind::Store {
+            "STORE"
+        } else {
+            "UID STORE"
+        };
+        let item = match (action, silent) {
+            (StoreAction::Replace, false) => "FLAGS",
+            (StoreAction::Replace, true) => "FLAGS.SILENT",
+            (StoreAction::Add, false) => "+FLAGS",
+            (StoreAction::Add, true) => "+FLAGS.SILENT",
+            (StoreAction::Remove, false) => "-FLAGS",
+            (StoreAction::Remove, true) => "-FLAGS.SILENT",
+        };
+        let command = self.message_command(kind, name, set)?.atom(item)?;
+        self.send(kind, &flag_list(command, flags)?, None)
+    }
+
+    /// Send `COPY`. The new UIDs are in the completion's `COPYUID` code.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when a command cannot be sent now, or for a bad set or name.
+    pub fn copy<'a>(
+        &mut self,
+        set: &str,
+        mailbox: impl Into<MailboxName<'a>>,
+    ) -> Result<Tag, ClientError> {
+        let command = self.message_command(CommandKind::Copy, "COPY", set)?;
+        let command = command.astring(&self.wire_name(mailbox.into())?)?;
+        self.send(CommandKind::Copy, &command, None)
+    }
+
+    /// Send `UID COPY`.
+    ///
+    /// # Errors
+    ///
+    /// As [`copy`](Self::copy).
+    pub fn uid_copy<'a>(
+        &mut self,
+        set: &str,
+        mailbox: impl Into<MailboxName<'a>>,
+    ) -> Result<Tag, ClientError> {
+        let command = self.message_command(CommandKind::UidCopy, "UID COPY", set)?;
+        let command = command.astring(&self.wire_name(mailbox.into())?)?;
+        self.send(CommandKind::UidCopy, &command, None)
+    }
+
+    /// Send `SEARCH` for the messages that match all of `keys`. The answer is the completion's
+    /// [`Reply::Search`], in sequence numbers. `CHARSET UTF-8` is named when a string needs it and the
+    /// session is not rev2.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when a command cannot be sent now, or for a key that cannot be written.
+    ///
+    /// [`Reply::Search`]: crate::Reply::Search
+    pub fn search(&mut self, keys: &[SearchKey]) -> Result<Tag, ClientError> {
+        self.search_as(CommandKind::Search, "SEARCH", keys)
+    }
+
+    /// Send `UID SEARCH`: [`search`](Self::search) answered in UIDs.
+    ///
+    /// # Errors
+    ///
+    /// As [`search`](Self::search).
+    pub fn uid_search(&mut self, keys: &[SearchKey]) -> Result<Tag, ClientError> {
+        self.search_as(CommandKind::UidSearch, "UID SEARCH", keys)
+    }
+
+    fn search_as(
+        &mut self,
+        kind: CommandKind,
+        name: &str,
+        keys: &[SearchKey],
+    ) -> Result<Tag, ClientError> {
+        if keys.is_empty() {
+            return Err(CommandError::BadToken.into());
+        }
+        let mut needs = Needs::default();
+        for key in keys {
+            key.needs(0, &mut needs)?;
+        }
+        self.in_selected(kind, kind == CommandKind::Search || needs.sequence)?;
+        if needs.saved && !self.offers("SEARCHRES") {
+            return Err(ClientError::State("SEARCHRES is not advertised"));
+        }
+        let mut command = Command::new(name)?;
+        if needs.charset && !self.is_rev2() {
+            command = command.atom("CHARSET")?.atom("UTF-8")?;
+        }
+        for key in keys {
+            command = key.write(command)?;
+        }
+        self.send(kind, &command, None)
+    }
+
+    /// Send `APPEND` for a message of `length` octets, which is not held here: after
+    /// [`Event::AppendReady`], give it to [`append_data`](Self::append_data) in pieces of any size, sending
+    /// the output as you go. The new UID is in the completion's `APPENDUID` code.
+    ///
+    /// The server may refuse before asking for the message. An answer while the message is being written ends
+    /// the session, since there is then no telling where the server thinks the command ends.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError`] when a command cannot be sent now, for a bad name, flag or date, or for a `length` of
+    /// zero.
+    ///
+    /// [`Event::AppendReady`]: crate::Event::AppendReady
+    pub fn append<'a>(
+        &mut self,
+        mailbox: impl Into<MailboxName<'a>>,
+        options: &AppendOptions,
+        length: u64,
+    ) -> Result<Tag, ClientError> {
+        self.in_authenticated(CommandKind::Append)?;
+        if length == 0 || i64::try_from(length).is_err() {
+            return Err(CommandError::BadToken.into());
+        }
+        let mut command = Command::new("APPEND")?.astring(&self.wire_name(mailbox.into())?)?;
+        if !options.flags.is_empty() {
+            command = flag_list(command, &options.flags)?;
+        }
+        if let Some(date) = options.date {
+            command = command.checked(date.wire()?.into());
+        }
+        let encoding = self.encoding();
+        let synchronizing = match encoding.non_sync {
+            NonSync::Never => true,
+            NonSync::Small => length > 4096,
+            NonSync::Any => false,
+        };
+        let tag = alloc::format!("{}", Tag(self.tags + 1));
+        let mut chunks = command.encode(&tag, encoding)?;
+        // The literal's marker takes the place of the final CRLF.
+        if let Some(last) = chunks.last_mut() {
+            last.truncate(last.len().saturating_sub(2));
+            let plus = if synchronizing { "" } else { "+" };
+            last.extend_from_slice(alloc::format!(" {{{length}{plus}}}\r\n").as_bytes());
+        }
+        let ready = !synchronizing && chunks.len() == 1;
+        let tag = self.launch(CommandKind::Append, chunks.into(), None);
+        if let Some(p) = self.pending.back_mut() {
+            p.upload = Some(Upload {
+                remaining: length,
+                synchronizing,
+                ready,
+                announced: false,
+            });
+        }
+        Ok(tag)
+    }
+
+    /// How many octets of the `APPEND` message are still to be given.
+    #[must_use]
+    pub fn append_remaining(&self) -> Option<u64> {
+        self.pending.back()?.upload.map(|u| u.remaining)
+    }
+
+    /// Add octets of the `APPEND` message to the output. The command's CRLF follows the last of them.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] when the server has not asked for them or there are more than announced;
+    /// [`ClientError::Command`] for NUL, which only a `literal8` may hold. Nothing is written on an error.
+    pub fn append_data(&mut self, data: &[u8]) -> Result<(), ClientError> {
+        self.alive()?;
+        let waiting = ClientError::State("the server is not waiting for a message");
+        let Some(p) = self.pending.back_mut() else {
+            return Err(waiting);
+        };
+        let Some(upload) = p.upload.as_mut().filter(|u| u.ready) else {
+            return Err(waiting);
+        };
+        let Some(remaining) = upload.remaining.checked_sub(data.len() as u64) else {
+            return Err(ClientError::State("more octets than APPEND announced"));
+        };
+        if data.contains(&0) {
+            return Err(CommandError::ForbiddenOctet.into());
+        }
+        upload.remaining = remaining;
+        self.output.extend_from_slice(data);
+        if remaining == 0 {
+            p.upload = None;
+            self.output.extend_from_slice(b"\r\n");
+        }
+        Ok(())
+    }
+}

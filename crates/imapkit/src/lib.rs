@@ -12,15 +12,21 @@ extern crate alloc;
 mod client;
 mod command;
 mod error;
+mod fetch;
 mod frame;
 mod message;
 mod response;
+mod search;
 mod utf7;
 mod value;
 
-pub use client::{Client, ClientError, CommandKind, Event, Mailbox, State, Transport};
+pub use client::{
+    AppendOptions, Client, ClientError, CommandKind, Event, Mailbox, MailboxName, Reply,
+    SearchResult, State, StatusItem, StoreAction, Tag, Transport,
+};
 pub use command::{Command, CommandError, CommandLine, Encoding, NonSync};
 pub use error::{Error, Oversize};
+pub use fetch::{FetchAttribute, Partial, Section, SectionText};
 pub use frame::{Frame, FrameEvent, Framer, Limits};
 pub use message::{
     Address, AddressEntry, BodyStructure, Content, Disposition, Envelope, Extensions, MessageData,
@@ -28,7 +34,9 @@ pub use message::{
 };
 pub use mxkit_core::LineError;
 pub use response::{
-    Code, Data, Esearch, FetchItem, MailboxList, Response, Status, StatusLine, Tagged,
+    Code, Data, Esearch, FetchItem, MailboxList, MailboxStatus, Response, Status, StatusLine,
+    Tagged,
 };
+pub use search::{Date, DateTime, SearchKey};
 pub use utf7::{NameError, decode_mailbox_name, encode_mailbox_name};
 pub use value::Value;

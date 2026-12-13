@@ -123,6 +123,29 @@ pub struct MailboxList {
     pub extended: Option<Value>,
 }
 
+/// A `STATUS` response: what is known of a mailbox that need not be selected.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MailboxStatus {
+    /// The name as it is on the wire: modified UTF-7 from a rev1 server.
+    pub name: Vec<u8>,
+    /// `MESSAGES`.
+    pub messages: Option<u32>,
+    /// `RECENT` (RFC 3501).
+    pub recent: Option<u32>,
+    /// `UIDNEXT`.
+    pub uid_next: Option<u32>,
+    /// `UIDVALIDITY`.
+    pub uid_validity: Option<u32>,
+    /// `UNSEEN`.
+    pub unseen: Option<u32>,
+    /// `DELETED`.
+    pub deleted: Option<u32>,
+    /// `SIZE`, in octets.
+    pub size: Option<u64>,
+    /// Items of extensions.
+    pub other: Vec<(String, Value)>,
+}
+
 /// An `ESEARCH` response (RFC 9051 section 7.3.4).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Esearch {
@@ -175,6 +198,8 @@ pub enum Data {
     },
     /// `ESEARCH`.
     Esearch(Esearch),
+    /// `STATUS`.
+    MailboxStatus(MailboxStatus),
     /// The number of messages in the mailbox.
     Exists(u32),
     /// `RECENT` (RFC 3501).
@@ -411,6 +436,7 @@ fn data(c: &mut Cursor<'_>) -> Result<Data, Error> {
         "LSUB" => Data::Lsub(mailbox_list(c)?),
         "SEARCH" => search(c)?,
         "ESEARCH" => Data::Esearch(esearch(c)?),
+        "STATUS" => Data::MailboxStatus(mailbox_status(c)?),
         _ => Data::Other {
             values: c.rest()?,
             name,
@@ -451,6 +477,40 @@ fn mailbox_list(c: &mut Cursor<'_>) -> Result<MailboxList, Error> {
         name,
         extended,
     })
+}
+
+fn mailbox_status(c: &mut Cursor<'_>) -> Result<MailboxStatus, Error> {
+    let mut out = MailboxStatus {
+        name: next_value(c)?
+            .as_astring()
+            .ok_or(Error::Syntax("expected a mailbox name"))?
+            .to_vec(),
+        ..MailboxStatus::default()
+    };
+    let mut items = list_of(next_value(c)?)?.into_iter();
+    while let Some(key) = items.next() {
+        let Value::Atom(key) = key else {
+            return Err(Error::Syntax("expected a status item"));
+        };
+        let key = lossy(&key).to_ascii_uppercase();
+        let value = items
+            .next()
+            .ok_or(Error::Syntax("status item without a value"))?;
+        let number = || value.as_number().ok_or(Error::Syntax("expected a number"));
+        let number32 =
+            || u32::try_from(number()?).map_err(|_| Error::Syntax("status number out of range"));
+        match key.as_str() {
+            "MESSAGES" => out.messages = Some(number32()?),
+            "RECENT" => out.recent = Some(number32()?),
+            "UIDNEXT" => out.uid_next = Some(number32()?),
+            "UIDVALIDITY" => out.uid_validity = Some(number32()?),
+            "UNSEEN" => out.unseen = Some(number32()?),
+            "DELETED" => out.deleted = Some(number32()?),
+            "SIZE" => out.size = Some(number()?),
+            _ => out.other.push((key, value)),
+        }
+    }
+    Ok(out)
 }
 
 fn search(c: &mut Cursor<'_>) -> Result<Data, Error> {

@@ -7,7 +7,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | Milestone | Content | Rows ok | Rows open |
 |---|---|---|---|
 | M1 | Wire grammar and client session | 50 | 0 |
-| M2 | Everyday mail against rev1 and rev2 servers | 5 | 11 |
+| M2 | Everyday mail against rev1 and rev2 servers | 14 | 2 |
 | M3 | Extensions | 0 | 10 |
 | M4 | Server side | 0 | 4 |
 
@@ -80,17 +80,17 @@ Mailbox names, the remaining base commands, typed message attributes and SASL.
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
 | [ok] | `imap.name.utf7`: Mailbox names are converted to and from modified UTF-7, refusing superfluous shifts and encoded ASCII. | RFC 9051 §A.1 | `crates/imapkit/tests/name.rs::modified_utf7_is_converted_both_ways_and_only_in_its_canonical_form` |
-| [open] | `imap.enable.rev2`: The client sends ENABLE IMAP4rev2 when both revisions are advertised and then uses UTF-8 names. | RFC 9051 §6.3.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_enable_rev2` |
+| [ok] | `imap.enable.rev2`: The client sends ENABLE IMAP4rev2 when both revisions are advertised and then uses UTF-8 names. | RFC 9051 §6.3.1 | `crates/imapkit/tests/client.rs::enable_rev2_is_sent_to_a_server_of_both_revisions_and_names_become_utf8` |
 | [open] | `imap.auth.sasl`: Mechanisms of mxkit-sasl drive AUTHENTICATE, the success data included. | RFC 9051 §6.2.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_auth_sasl` |
 | [open] | `imap.auth.sasl-layer`: A mechanism that negotiates a security layer is refused. | RFC 9051 §6.2.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_auth_sasl_layer` |
-| [open] | `imap.client.pipeline`: Several commands are in flight, and the ambiguous combinations are refused. | RFC 9051 §5.5 | `crates/imapkit/tests/roadmap_stubs.rs::imap_client_pipeline` |
-| [open] | `imap.command.list`: The client sends LIST with a reference and a pattern and collects the responses. | RFC 9051 §6.3.9 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_list` |
-| [open] | `imap.command.status`: The client sends STATUS and types its answer. | RFC 9051 §6.3.11 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_status` |
-| [open] | `imap.command.fetch`: The client writes FETCH and UID FETCH with sections and partial ranges. | RFC 9051 §6.4.5 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_fetch` |
-| [open] | `imap.command.uid`: The client writes the UID forms of the message commands. | RFC 9051 §6.4.9 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_uid` |
-| [open] | `imap.command.search`: The client writes SEARCH keys with a charset. | RFC 9051 §6.4.4 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_search` |
-| [open] | `imap.command.close`: CLOSE, UNSELECT, EXAMINE and EXPUNGE move the session state as the RFC says. | RFC 9051 §6.4.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_close` |
-| [open] | `imap.command.append`: APPEND streams a message as a literal and reads APPENDUID. | RFC 9051 §6.3.12 | `crates/imapkit/tests/roadmap_stubs.rs::imap_command_append` |
+| [ok] | `imap.client.pipeline`: Several commands are in flight, and the ambiguous combinations are refused. | RFC 9051 §5.5 | `crates/imapkit/tests/client.rs::several_commands_are_in_flight_and_ambiguous_ones_are_refused` |
+| [ok] | `imap.command.list`: The client sends LIST with a reference and a pattern and collects the responses. | RFC 9051 §6.3.9 | `crates/imapkit/tests/client.rs::list_is_sent_and_its_responses_collected` |
+| [ok] | `imap.command.status`: The client sends STATUS and types its answer. | RFC 9051 §6.3.11 | `crates/imapkit/tests/client.rs::status_is_sent_and_its_answer_typed` |
+| [ok] | `imap.command.fetch`: The client writes FETCH and UID FETCH with sections and partial ranges. | RFC 9051 §6.4.5 | `crates/imapkit/tests/client.rs::fetch_is_written_with_sections_and_partial_ranges` |
+| [ok] | `imap.command.uid`: The client writes the UID forms of the message commands. | RFC 9051 §6.4.9 | `crates/imapkit/tests/client.rs::the_uid_forms_of_the_message_commands_are_written` |
+| [ok] | `imap.command.search`: The client writes SEARCH keys with a charset. | RFC 9051 §6.4.4 | `crates/imapkit/tests/client.rs::search_is_written_with_its_charset_and_its_matches_collected` |
+| [ok] | `imap.command.close`: CLOSE, UNSELECT, EXAMINE and EXPUNGE move the session state as the RFC says. | RFC 9051 §6.4.1 | `crates/imapkit/tests/client.rs::close_unselect_examine_and_expunge_move_the_state` |
+| [ok] | `imap.command.append`: APPEND streams a message as a literal and reads APPENDUID. | RFC 9051 §6.3.12 | `crates/imapkit/tests/client.rs::append_streams_the_message_and_reads_appenduid` |
 | [ok] | `imap.response.envelope`: ENVELOPE and address lists are typed, groups included. | RFC 9051 §7.5.2 | `crates/imapkit/tests/message.rs::envelopes_and_address_groups_are_typed` |
 | [ok] | `imap.response.bodystructure`: BODY and BODYSTRUCTURE are typed, tolerating unknown extension data. | RFC 9051 §7.5.2 | `crates/imapkit/tests/message.rs::body_structures_are_typed_and_unknown_extension_data_is_kept` |
 | [ok] | `imap.response.binary`: BINARY, BINARY.SIZE and literal8 results are typed. | RFC 9051 §7.5.2 | `crates/imapkit/tests/message.rs::binary_sections_sizes_and_literal8_are_typed` |

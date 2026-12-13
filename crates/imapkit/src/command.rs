@@ -84,7 +84,7 @@ impl fmt::Debug for Command {
 }
 
 /// `ATOM-CHAR` of RFC 9051 section 9.
-fn is_atom_char(b: u8) -> bool {
+pub(crate) fn is_atom_char(b: u8) -> bool {
     b.is_ascii_graphic() && !b"(){%*\"\\]".contains(&b)
 }
 
@@ -93,6 +93,20 @@ fn check_token(text: &str, ok: impl Fn(u8) -> bool) -> Result<Vec<u8>, CommandEr
         return Err(CommandError::BadToken);
     }
     Ok(text.as_bytes().to_vec())
+}
+
+fn is_sequence_set(set: &str) -> bool {
+    let number = |n: &str| {
+        n == "*"
+            || (n.starts_with(|c: char| ('1'..='9').contains(&c))
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && n.parse::<u32>().is_ok())
+    };
+    set == "$"
+        || set.split(',').all(|element| {
+            let mut ends = element.splitn(2, ':');
+            ends.next().is_some_and(number) && ends.next().is_none_or(number)
+        })
 }
 
 impl Command {
@@ -126,14 +140,21 @@ impl Command {
         Ok(self.with(Part::Token(atom.as_bytes().to_vec())))
     }
 
-    /// Add a sequence set such as `1:4,7,9:*` or `$`.
+    /// Add a sequence set such as `1:4,7,9:*`, or `$` (RFC 9051 section 9, `sequence-set`).
     ///
     /// # Errors
     ///
-    /// [`CommandError::BadToken`] for any other octet.
+    /// [`CommandError::BadToken`] for anything else, zero and numbers past 32 bits included.
     pub fn sequence_set(self, set: &str) -> Result<Self, CommandError> {
-        let token = check_token(set, |b| b.is_ascii_digit() || b":,*$".contains(&b))?;
-        Ok(self.with(Part::Token(token)))
+        if !is_sequence_set(set) {
+            return Err(CommandError::BadToken);
+        }
+        Ok(self.with(Part::Token(set.as_bytes().to_vec())))
+    }
+
+    /// Add octets that a builder of this crate has already checked.
+    pub(crate) fn checked(self, token: Vec<u8>) -> Self {
+        self.with(Part::Token(token))
     }
 
     /// Add a string value. It is written as an atom, a quoted string or a literal, whichever it needs.

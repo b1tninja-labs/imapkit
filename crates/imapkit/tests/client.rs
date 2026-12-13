@@ -1,8 +1,9 @@
 //! The client session against scripted transcripts, mostly the RFCs' examples.
 
 use imapkit::{
-    Client, ClientError, Code, CommandError, CommandKind, Data, Error, Event, Limits, State,
-    Status, Transport,
+    AppendOptions, Client, ClientError, Code, CommandError, CommandKind, Data, Date, DateTime,
+    Error, Event, FetchAttribute, Limits, Partial, Reply, SearchKey, Section, SectionText, State,
+    Status, StatusItem, StoreAction, Tag, Transport,
 };
 
 /// Hand the client `server` and collect what it reports.
@@ -32,7 +33,7 @@ fn fails(client: &mut Client, server: &str) -> ClientError {
 
 fn completed(events: &[Event]) -> (CommandKind, Status) {
     match events.last() {
-        Some(Event::Completed { command, line }) => (*command, line.status),
+        Some(Event::Completed { command, line, .. }) => (*command, line.status),
         other => panic!("{other:?}"),
     }
 }
@@ -377,7 +378,10 @@ fn select_names_follow_the_revision() {
     c.select("é".as_bytes()).unwrap();
     assert_eq!(c.take_output(), "A1 SELECT \"é\"\r\n".as_bytes());
     let mut c = tls("IMAP4rev2");
-    assert_eq!(c.select(b"INBOX"), Err(ClientError::State("SELECT")));
+    assert_eq!(
+        c.select(b"INBOX"),
+        Err(ClientError::State("not authenticated"))
+    );
 }
 
 #[test]
@@ -522,4 +526,706 @@ fn streamed_sections_reach_the_caller_only_with_a_mailbox() {
         events[2],
         Event::Data(Data::Fetch { sequence: 1, .. })
     ));
+}
+
+/// An authenticated session with `INBOX` selected, its `SELECT` being `A1`.
+fn selected(caps: &str) -> Client {
+    let mut c = authenticated(caps);
+    c.select(b"INBOX").unwrap();
+    feed(&mut c, "* 10 EXISTS\r\nA1 OK [READ-WRITE] done\r\n");
+    let _ = sent(&mut c);
+    c
+}
+
+/// The reply of the completion that ends `events`.
+fn reply(events: &[Event]) -> (Tag, &Reply) {
+    match events.last() {
+        Some(Event::Completed { tag, reply, .. }) => (*tag, reply),
+        other => panic!("{other:?}"),
+    }
+}
+
+const BUSY: ClientError = ClientError::State("a command is in progress");
+const NUMBERS: ClientError =
+    ClientError::State("message sequence numbers are ambiguous while that command is in progress");
+const MIXED: ClientError =
+    ClientError::State("its responses could not be told from those of the command in progress");
+
+#[test]
+fn several_commands_are_in_flight_and_ambiguous_ones_are_refused() {
+    // RFC 9051 section 5.5: FETCH + STORE + SEARCH + NOOP is valid.
+    let mut c = selected("IMAP4rev2");
+    let fetch = c.fetch("1", &[FetchAttribute::Flags]).unwrap();
+    let store = c.store("2", StoreAction::Add, true, &["\\Seen"]).unwrap();
+    let search = c.search(&[SearchKey::All]).unwrap();
+    let noop = c.noop().unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A2 FETCH 1 (FLAGS)\r\nA3 STORE 2 +FLAGS.SILENT (\\Seen)\r\nA4 SEARCH ALL\r\nA5 NOOP\r\n"
+    );
+    // FETCH + NOOP + STORE is not.
+    assert_eq!(c.store("1", StoreAction::Add, true, &["x"]), Err(NUMBERS));
+    assert_eq!(c.fetch("1", &[FetchAttribute::Flags]), Err(NUMBERS));
+    // Commands without sequence numbers may still follow, but not one that changes the state.
+    c.uid_fetch("7", &[FetchAttribute::Flags]).unwrap();
+    assert_eq!(c.select(b"x"), Err(BUSY));
+    assert_eq!(c.close(), Err(BUSY));
+    assert_eq!(c.logout(), Err(BUSY));
+    // Completions may come in any order; each names its command.
+    for tag in [noop, fetch, search, store] {
+        let events = feed(&mut c, &format!("{tag} OK done\r\n"));
+        assert_eq!(reply(&events).0, tag);
+    }
+
+    // STORE + COPY + EXPUNGE is valid; STORE + COPY + FETCH and COPY + COPY are not.
+    let mut c = selected("IMAP4rev2");
+    c.store("1", StoreAction::Replace, false, &[]).unwrap();
+    c.copy("1", b"a").unwrap();
+    assert_eq!(c.fetch("1", &[FetchAttribute::Uid]), Err(NUMBERS));
+    assert_eq!(c.copy("2", b"a"), Err(NUMBERS));
+    c.expunge().unwrap();
+    // A UID command may let EXPUNGE through, so a sequence set in a UID SEARCH waits too.
+    assert_eq!(
+        c.uid_search(&[SearchKey::Sequence("1:3".into())]),
+        Err(NUMBERS)
+    );
+    // Two searches, or two lists, could not be told apart.
+    let mut c = selected("IMAP4rev2");
+    c.uid_search(&[SearchKey::All]).unwrap();
+    assert_eq!(c.uid_search(&[SearchKey::Seen]), Err(MIXED));
+    assert_eq!(c.search(&[SearchKey::Seen]), Err(NUMBERS));
+    c.list("", "*").unwrap();
+    assert_eq!(c.list("", "%"), Err(MIXED));
+
+    // A command that changes the state travels alone.
+    let mut c = authenticated("IMAP4rev2");
+    c.examine(b"a").unwrap();
+    assert_eq!(c.noop(), Err(BUSY));
+
+    // Nothing is sent while a literal waits for the server.
+    let mut c = authenticated("IMAP4rev1");
+    c.status(&"x".repeat(2000), &[StatusItem::Messages])
+        .unwrap();
+    assert_eq!(
+        c.noop(),
+        Err(ClientError::State("a literal is waiting to be sent"))
+    );
+    feed(&mut c, "+ go\r\n");
+    c.noop().unwrap();
+    // The continuation belonged to the literal; another one belongs to nothing.
+    assert_eq!(
+        fails(&mut c, "+ more\r\n"),
+        ClientError::Protocol("unexpected continuation")
+    );
+}
+
+#[test]
+fn enable_rev2_is_sent_to_a_server_of_both_revisions_and_names_become_utf8() {
+    // RFC 9051 section 6.3.1.
+    let mut c = authenticated("IMAP4rev1 IMAP4rev2 LITERAL+");
+    assert!(!c.is_rev2());
+    let tag = c.enable_rev2().unwrap().unwrap();
+    assert_eq!(sent(&mut c), "A1 ENABLE IMAP4rev2\r\n");
+    assert_eq!(c.noop(), Err(BUSY));
+    let events = feed(&mut c, &format!("* ENABLED IMAP4rev2\r\n{tag} OK done\r\n"));
+    assert_eq!(completed(&events), (CommandKind::Enable, Status::Ok));
+    assert!(c.is_rev2());
+    assert_eq!(c.enable_rev2(), Ok(None));
+    c.examine("Entw\u{fc}rfe & mehr").unwrap();
+    assert_eq!(sent(&mut c), "A2 EXAMINE \"Entw\u{fc}rfe & mehr\"\r\n");
+    assert_eq!(c.mailbox_name("\u{fc}".as_bytes()).unwrap(), "\u{fc}");
+
+    // Until then, and if the server enables nothing, names are modified UTF-7.
+    for enabled in ["", " CONDSTORE"] {
+        let mut c = authenticated("IMAP4rev1 IMAP4rev2");
+        c.enable_rev2().unwrap();
+        feed(&mut c, &format!("* ENABLED{enabled}\r\nA1 OK done\r\n"));
+        assert!(!c.is_rev2());
+        let _ = sent(&mut c);
+        c.select("Entw\u{fc}rfe").unwrap();
+        assert_eq!(sent(&mut c), "A2 SELECT Entw&APw-rfe\r\n");
+        assert_eq!(c.mailbox_name(b"Entw&APw-rfe").unwrap(), "Entw\u{fc}rfe");
+        // Once a mailbox was selected ENABLE may not be sent.
+        feed(&mut c, "A2 NO nope\r\n");
+        assert_eq!(c.enable_rev2(), Err(ClientError::State("ENABLE")));
+    }
+    // A refused ENABLE changes nothing either.
+    let mut c = authenticated("IMAP4rev1 IMAP4rev2");
+    c.enable_rev2().unwrap();
+    feed(&mut c, "* ENABLED IMAP4rev2\r\nA1 BAD no\r\n");
+    assert!(!c.is_rev2());
+    // One revision only: there is nothing to choose.
+    for caps in ["IMAP4rev1", "IMAP4rev2"] {
+        let mut c = authenticated(caps);
+        assert_eq!(c.enable_rev2(), Ok(None));
+        assert_eq!(sent(&mut c), "");
+    }
+    // A name whose wire form is unknown is not guessed.
+    let mut c = tls("IMAP4rev1");
+    c.login(b"a", b"b").unwrap();
+    feed(&mut c, "A1 OK in\r\n");
+    assert_eq!(
+        c.select("a&b"),
+        Err(ClientError::State(
+            "ask for CAPABILITY before using that name"
+        ))
+    );
+    assert_eq!(
+        c.select("a\r\nA9 DELETE x"),
+        Err(ClientError::Command(CommandError::ForbiddenOctet))
+    );
+}
+
+#[test]
+fn list_is_sent_and_its_responses_collected() {
+    let mut c = authenticated("IMAP4rev1");
+    let tag = c.list("", "Entw\u{fc}rfe/%").unwrap();
+    assert_eq!(sent(&mut c), "A1 LIST \"\" \"Entw&APw-rfe/%\"\r\n");
+    let events = feed(
+        &mut c,
+        "* LIST (\\HasNoChildren) \"/\" Entw&APw-rfe/a\r\n* LIST () \"/\" {3}\r\nb c\r\nA1 OK done\r\n",
+    );
+    // Collected, not reported one by one.
+    assert_eq!(events.len(), 1);
+    let (got, Reply::List(list)) = reply(&events) else {
+        panic!("{events:?}");
+    };
+    assert_eq!((got, list.len()), (tag, 2));
+    assert_eq!(c.mailbox_name(&list[0].name).unwrap(), "Entw\u{fc}rfe/a");
+    assert_eq!(list[1].name, b"b c");
+    // A listed name goes back as it came.
+    let _ = sent(&mut c);
+    c.select(&list[0].name).unwrap();
+    assert_eq!(sent(&mut c), "A2 SELECT Entw&APw-rfe/a\r\n");
+    // With no LIST in progress the response is reported.
+    let events = feed(&mut c, "* LIST () \"/\" x\r\nA2 OK done\r\n");
+    assert!(matches!(events[0], Event::Data(Data::List(_))));
+    // An empty result is an empty list.
+    c.list(b"ref/", b"*").unwrap();
+    let events = feed(&mut c, "A3 OK done\r\n");
+    assert_eq!(reply(&events).1, &Reply::List(Vec::new()));
+
+    // A server cannot make the client keep responses without end.
+    for limits in [
+        Limits {
+            nodes: 8,
+            ..Limits::default()
+        },
+        Limits {
+            total: 500,
+            ..Limits::default()
+        },
+    ] {
+        let mut c = Client::new(Transport::Tls, limits);
+        feed(&mut c, "* PREAUTH [CAPABILITY IMAP4rev2] x\r\n");
+        c.list("", "*").unwrap();
+        let flood = "* LIST () \"/\" mailbox\r\n".repeat(100);
+        assert!(matches!(
+            fails(&mut c, &flood),
+            ClientError::Wire(Error::TooLarge(_))
+        ));
+    }
+}
+
+#[test]
+fn status_is_sent_and_its_answer_typed() {
+    // The example of RFC 9051 section 6.3.11.
+    let mut c = authenticated("IMAP4rev2");
+    c.status("blurdybloop", &[StatusItem::UidNext, StatusItem::Messages])
+        .unwrap();
+    assert_eq!(sent(&mut c), "A1 STATUS blurdybloop (UIDNEXT MESSAGES)\r\n");
+    c.status(b"inbox", &[StatusItem::Size, StatusItem::Deleted])
+        .unwrap();
+    assert_eq!(
+        c.status("blurdybloop", &[StatusItem::Unseen]),
+        Err(ClientError::State("STATUS of that mailbox is in progress"))
+    );
+    let events = feed(
+        &mut c,
+        "* STATUS INBOX (SIZE 9000000000 DELETED 0 X-Y 4)\r\n\
+         * STATUS blurdybloop (MESSAGES 231 UIDNEXT 44292)\r\nA1 OK done\r\n",
+    );
+    let (_, Reply::Status(first)) = reply(&events) else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        (first.messages, first.uid_next, first.size),
+        (Some(231), Some(44292), None)
+    );
+    let events = feed(&mut c, "A2 OK done\r\n");
+    let (_, Reply::Status(second)) = reply(&events) else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        (second.size, second.deleted, second.other.len()),
+        (Some(9_000_000_000), Some(0), 1)
+    );
+    // Another mailbox's answer is not taken for this one.
+    c.status("a", &[StatusItem::Messages]).unwrap();
+    let events = feed(&mut c, "* STATUS b (MESSAGES 1)\r\nA3 NO no\r\n");
+    assert!(matches!(events[0], Event::Data(Data::MailboxStatus(_))));
+    assert_eq!(reply(&events).1, &Reply::None);
+    assert_eq!(
+        c.status("a", &[]),
+        Err(ClientError::Command(CommandError::BadToken))
+    );
+    let refused = ClientError::State("STATUS item not offered by the server");
+    assert_eq!(c.status("a", &[StatusItem::Recent]), Err(refused));
+    let mut c = authenticated("IMAP4rev1");
+    for item in [StatusItem::Size, StatusItem::Deleted] {
+        assert_eq!(c.status("a", &[item]), Err(refused));
+    }
+    c.status("a", &[StatusItem::Recent]).unwrap();
+    for bad in [
+        "* STATUS a (MESSAGES)\r\n",
+        "* STATUS a (MESSAGES 4294967296)\r\n",
+        "* STATUS a MESSAGES\r\n",
+        "* STATUS (a) (MESSAGES 1)\r\n",
+    ] {
+        let mut c = authenticated("IMAP4rev1");
+        assert!(
+            matches!(fails(&mut c, bad), ClientError::Wire(_)),
+            "{bad:?}"
+        );
+    }
+}
+
+fn section(part: &[u32], text: Option<SectionText>) -> Section {
+    Section {
+        part: part.to_vec(),
+        text,
+    }
+}
+
+#[test]
+fn fetch_is_written_with_sections_and_partial_ranges() {
+    let mut c = selected("IMAP4rev2");
+    c.fetch(
+        "2:4",
+        &[
+            FetchAttribute::Flags,
+            FetchAttribute::Section {
+                section: section(
+                    &[],
+                    Some(SectionText::HeaderFields(vec![
+                        "DATE".into(),
+                        "FROM".into(),
+                    ])),
+                ),
+                partial: None,
+                peek: false,
+            },
+            FetchAttribute::Section {
+                section: section(&[4, 2], Some(SectionText::Mime)),
+                partial: Some(Partial {
+                    offset: 0,
+                    length: 2048,
+                }),
+                peek: true,
+            },
+            FetchAttribute::Section {
+                section: Section::default(),
+                partial: None,
+                peek: true,
+            },
+            FetchAttribute::Binary {
+                part: vec![1],
+                partial: Some(Partial {
+                    offset: 5,
+                    length: 1,
+                }),
+                peek: true,
+            },
+            FetchAttribute::BinarySize(vec![1, 2]),
+            FetchAttribute::Envelope,
+            FetchAttribute::BodyStructure,
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A2 FETCH 2:4 (FLAGS BODY[HEADER.FIELDS (DATE FROM)] BODY.PEEK[4.2.MIME]<0.2048> BODY.PEEK[] \
+         BINARY.PEEK[1]<5.1> BINARY.SIZE[1.2] ENVELOPE BODYSTRUCTURE)\r\n"
+    );
+    // The data is reported as it arrives.
+    let events = feed(&mut c, "* 2 FETCH (UID 9)\r\nA2 OK done\r\n");
+    assert!(matches!(
+        events[0],
+        Event::Data(Data::Fetch { sequence: 2, .. })
+    ));
+    c.uid_fetch(
+        "4827313:4828442",
+        &[FetchAttribute::Section {
+            section: section(&[3], Some(SectionText::HeaderFieldsNot(vec!["To".into()]))),
+            partial: None,
+            peek: false,
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A3 UID FETCH 4827313:4828442 (BODY[3.HEADER.FIELDS.NOT (To)])\r\n"
+    );
+}
+
+#[test]
+fn nothing_a_caller_supplies_breaks_out_of_a_fetch() {
+    let mut c = selected("IMAP4rev2");
+    let bad = |section, partial| FetchAttribute::Section {
+        section,
+        partial,
+        peek: false,
+    };
+    let fields = |f: &str| section(&[], Some(SectionText::HeaderFields(vec![f.into()])));
+    for attribute in [
+        bad(fields("A)]\r\nA9 DELETE x"), None),
+        bad(fields("A B"), None),
+        bad(fields("A:"), None),
+        bad(fields(""), None),
+        bad(section(&[], Some(SectionText::HeaderFields(vec![]))), None),
+        bad(section(&[0], None), None),
+        bad(section(&[], Some(SectionText::Mime)), None),
+        bad(
+            Section::default(),
+            Some(Partial {
+                offset: 0,
+                length: 0,
+            }),
+        ),
+        bad(
+            Section::default(),
+            Some(Partial {
+                offset: u64::MAX,
+                length: 1,
+            }),
+        ),
+        FetchAttribute::BinarySize(vec![0]),
+    ] {
+        assert_eq!(
+            c.uid_fetch("1", std::slice::from_ref(&attribute)),
+            Err(ClientError::Command(CommandError::BadToken)),
+            "{attribute:?}"
+        );
+    }
+    for set in [
+        "",
+        "0",
+        "1:",
+        "1,,2",
+        "1:2:3",
+        "a",
+        "1 2",
+        "4294967296",
+        "01",
+        "$,1",
+    ] {
+        assert_eq!(
+            c.uid_fetch(set, &[FetchAttribute::Uid]),
+            Err(ClientError::Command(CommandError::BadToken)),
+            "{set:?}"
+        );
+    }
+    assert_eq!(
+        c.uid_fetch("1", &[]),
+        Err(ClientError::Command(CommandError::BadToken))
+    );
+    assert_eq!(sent(&mut c), "");
+    // BINARY and the saved result need the server's support.
+    let mut c = selected("IMAP4rev1");
+    assert_eq!(
+        c.fetch("1", &[FetchAttribute::BinarySize(vec![1])]),
+        Err(ClientError::State("BINARY is not advertised"))
+    );
+    assert_eq!(
+        c.fetch("$", &[FetchAttribute::Uid]),
+        Err(ClientError::State("SEARCHRES is not advertised"))
+    );
+    let mut c = authenticated("IMAP4rev2");
+    assert_eq!(
+        c.fetch("1", &[FetchAttribute::Uid]),
+        Err(ClientError::State("no mailbox is selected"))
+    );
+}
+
+#[test]
+fn the_uid_forms_of_the_message_commands_are_written() {
+    // RFC 9051 section 6.4.9.
+    let mut c = selected("IMAP4rev2");
+    c.uid_fetch("4827313:4828442", &[FetchAttribute::Flags])
+        .unwrap();
+    c.uid_store(
+        "304,319:320",
+        StoreAction::Remove,
+        false,
+        &["\\Flagged", "$Junk"],
+    )
+    .unwrap();
+    c.uid_copy("305:*", "Sent Items").unwrap();
+    c.uid_search(&[SearchKey::Uid("443:557".into())]).unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A2 UID FETCH 4827313:4828442 (FLAGS)\r\n\
+         A3 UID STORE 304,319:320 -FLAGS (\\Flagged $Junk)\r\n\
+         A4 UID COPY 305:* \"Sent Items\"\r\n\
+         A5 UID SEARCH UID 443:557\r\n"
+    );
+    let events = feed(
+        &mut c,
+        "A4 OK [COPYUID 38505 304,319:320 3956:3958] done\r\n",
+    );
+    let Some(Event::Completed { command, line, .. }) = events.last() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(*command, CommandKind::UidCopy);
+    assert!(matches!(
+        line.code,
+        Some(Code::CopyUid {
+            validity: 38505,
+            ..
+        })
+    ));
+    let mut c = selected("IMAP4rev2");
+    for flag in ["\\Recent", "a b", "x)\r\n"] {
+        assert_eq!(
+            c.uid_store("1", StoreAction::Add, false, &[flag]),
+            Err(ClientError::Command(CommandError::BadToken))
+        );
+    }
+}
+
+const fn date(year: u16, month: u8, day: u8) -> Date {
+    Date { year, month, day }
+}
+
+#[test]
+fn search_is_written_with_its_charset_and_its_matches_collected() {
+    // The first example of RFC 9051 section 6.4.4, without the result options.
+    let mut c = selected("IMAP4rev1");
+    let keys = [
+        SearchKey::Flagged,
+        SearchKey::Since(date(1994, 2, 1)),
+        SearchKey::Not(Box::new(SearchKey::From("Smith".into()))),
+        SearchKey::Or(
+            Box::new(SearchKey::And(vec![SearchKey::Seen, SearchKey::Larger(5)])),
+            Box::new(SearchKey::Header("Message-ID".into(), String::new())),
+        ),
+    ];
+    c.search(&keys).unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A2 SEARCH FLAGGED SINCE 1-Feb-1994 NOT FROM Smith OR (SEEN LARGER 5) HEADER Message-ID \"\"\r\n"
+    );
+    let events = feed(&mut c, "* SEARCH 2 3 4 9\r\nA2 OK done\r\n");
+    let (_, Reply::Search(result)) = reply(&events) else {
+        panic!("{events:?}");
+    };
+    assert_eq!(result.ranges, [(2, 4), (9, 9)]);
+    assert_eq!(result.ids().collect::<Vec<_>>(), [2, 3, 4, 9]);
+    assert!(!result.uid);
+
+    // A string beyond US-ASCII names its charset and goes as a literal to a rev1 server.
+    c.uid_search(&[SearchKey::Text("\u{43e}\u{442}".into())])
+        .unwrap();
+    assert_eq!(sent(&mut c), "A3 UID SEARCH CHARSET UTF-8 TEXT {4}\r\n");
+    feed(&mut c, "+ Ready\r\n");
+    assert_eq!(sent(&mut c), "\u{43e}\u{442}\r\n");
+    let events = feed(&mut c, "A3 NO [BADCHARSET (US-ASCII)] no\r\n");
+    assert_eq!(completed(&events), (CommandKind::UidSearch, Status::No));
+
+    // A rev2 server reads UTF-8 and answers with ESEARCH.
+    let mut c = selected("IMAP4rev2");
+    c.uid_search(&[SearchKey::Subject("\u{e9}".into())])
+        .unwrap();
+    assert_eq!(sent(&mut c), "A2 UID SEARCH SUBJECT \"\u{e9}\"\r\n");
+    let events = feed(
+        &mut c,
+        "* ESEARCH (TAG \"A9\") UID ALL 7\r\n* ESEARCH (TAG \"A2\") UID ALL 2,10:11,14:13\r\nA2 OK done\r\n",
+    );
+    // Another command's correlator is not this one's answer.
+    assert!(matches!(events[0], Event::Data(Data::Esearch(_))));
+    let (_, Reply::Search(result)) = reply(&events) else {
+        panic!("{events:?}");
+    };
+    assert_eq!(result.ranges, [(2, 2), (10, 11), (13, 14)]);
+    assert!(result.uid);
+    for set in ["1:*", "0", "1,,2", "x"] {
+        let mut c = selected("IMAP4rev2");
+        c.search(&[SearchKey::All]).unwrap();
+        let line = format!("* ESEARCH (TAG \"A2\") ALL {set}\r\n");
+        assert!(
+            matches!(fails(&mut c, &line), ClientError::Wire(_)),
+            "{set}"
+        );
+    }
+
+    // Keys that cannot be written send nothing.
+    let mut c = selected("IMAP4rev2");
+    let mut deep = SearchKey::All;
+    for _ in 0..1000 {
+        deep = SearchKey::Not(Box::new(deep));
+    }
+    for keys in [
+        vec![],
+        vec![SearchKey::And(vec![])],
+        vec![SearchKey::Before(date(1994, 2, 29))],
+        vec![SearchKey::On(date(1994, 13, 1))],
+        vec![SearchKey::Keyword("\\Seen".into())],
+        vec![SearchKey::Uid("1)".into())],
+        vec![SearchKey::Larger(u64::MAX)],
+        vec![deep],
+    ] {
+        assert!(matches!(c.search(&keys), Err(ClientError::Command(_))));
+    }
+    assert_eq!(
+        c.search(&[SearchKey::To("a\r\nA9 LOGOUT".into())]),
+        Err(ClientError::Command(CommandError::ForbiddenOctet))
+    );
+    assert_eq!(sent(&mut c), "");
+}
+
+#[test]
+fn close_unselect_examine_and_expunge_move_the_state() {
+    let mut c = selected("IMAP4rev2");
+    c.expunge().unwrap();
+    // The example of RFC 9051 section 6.4.3.
+    let events = feed(
+        &mut c,
+        "* 3 EXPUNGE\r\n* 3 EXPUNGE\r\n* 5 EXPUNGE\r\n* 8 EXPUNGE\r\nA2 OK done\r\n",
+    );
+    assert_eq!(events.len(), 5);
+    assert_eq!(c.state(), State::Selected);
+    assert_eq!(c.mailbox().unwrap().exists, 6);
+    c.close().unwrap();
+    assert_eq!(c.state(), State::Selected);
+    feed(&mut c, "A3 OK done\r\n");
+    assert_eq!((c.state(), c.mailbox()), (State::Authenticated, None));
+    for refused in [c.close(), c.unselect(), c.expunge()] {
+        assert_eq!(refused, Err(ClientError::State("no mailbox is selected")));
+    }
+    let _ = sent(&mut c);
+    c.examine(b"INBOX").unwrap();
+    assert_eq!(sent(&mut c), "A4 EXAMINE INBOX\r\n");
+    feed(&mut c, "* 1 EXISTS\r\nA4 OK done\r\n");
+    assert!(c.mailbox().unwrap().read_only);
+    // A refused command leaves the mailbox selected.
+    c.unselect().unwrap();
+    feed(&mut c, "A5 BAD no\r\n");
+    assert_eq!(c.state(), State::Selected);
+    let _ = sent(&mut c);
+    c.unselect().unwrap();
+    assert_eq!(sent(&mut c), "A6 UNSELECT\r\n");
+    feed(&mut c, "A6 OK done\r\n");
+    assert_eq!(c.state(), State::Authenticated);
+    // A failing EXAMINE leaves nothing selected.
+    c.examine(b"no").unwrap();
+    feed(&mut c, "A7 NO no\r\n");
+    assert_eq!((c.state(), c.mailbox()), (State::Authenticated, None));
+    // A rev1 server has UNSELECT only when it says so.
+    let mut c = selected("IMAP4rev1");
+    assert_eq!(
+        c.unselect(),
+        Err(ClientError::State("UNSELECT is not advertised"))
+    );
+    let mut c = selected("IMAP4rev1 UNSELECT");
+    c.unselect().unwrap();
+}
+
+#[test]
+fn append_streams_the_message_and_reads_appenduid() {
+    let options = AppendOptions {
+        flags: vec!["\\Seen".into()],
+        date: Some(DateTime {
+            date: date(1994, 2, 7),
+            hour: 21,
+            minute: 52,
+            second: 25,
+            zone: -8 * 60,
+        }),
+    };
+    let mut c = authenticated("IMAP4rev1");
+    let tag = c.append("saved-messages", &options, 10).unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A1 APPEND saved-messages (\\Seen) \" 7-Feb-1994 21:52:25 -0800\" {10}\r\n"
+    );
+    let not_yet = ClientError::State("the server is not waiting for a message");
+    assert_eq!(c.append_data(b"ab"), Err(not_yet));
+    assert_eq!(feed(&mut c, "+ Ready\r\n"), [Event::AppendReady { tag }]);
+    assert_eq!(c.append_remaining(), Some(10));
+    c.append_data(b"a\r\n\r\n").unwrap();
+    assert_eq!(sent(&mut c), "a\r\n\r\n");
+    assert_eq!(
+        c.noop(),
+        Err(ClientError::State("a literal is waiting to be sent"))
+    );
+    assert_eq!(
+        c.append_data(b"123456"),
+        Err(ClientError::State("more octets than APPEND announced"))
+    );
+    assert_eq!(
+        c.append_data(b"a\0"),
+        Err(ClientError::Command(CommandError::ForbiddenOctet))
+    );
+    c.append_data(b"hello").unwrap();
+    assert_eq!(sent(&mut c), "hello\r\n");
+    assert_eq!(
+        (c.append_remaining(), c.append_data(b"")),
+        (None, Err(not_yet))
+    );
+    let events = feed(&mut c, "A1 OK [APPENDUID 38505 3955] APPEND completed\r\n");
+    let Some(Event::Completed { line, .. }) = events.last() else {
+        panic!("{events:?}");
+    };
+    assert_eq!(
+        line.code,
+        Some(Code::AppendUid {
+            validity: 38505,
+            uids: "3955".into()
+        })
+    );
+
+    // LITERAL+ needs no continuation; a name that needs a synchronizing literal still waits for one.
+    let mut c = authenticated("IMAP4rev1 LITERAL+");
+    let tag = c.append("a", &AppendOptions::default(), 3).unwrap();
+    assert_eq!(sent(&mut c), "A1 APPEND a {3+}\r\n");
+    assert_eq!(c.poll().unwrap(), Some(Event::AppendReady { tag }));
+    c.append_data(b"abc").unwrap();
+    assert_eq!(sent(&mut c), "abc\r\n");
+    let mut c = authenticated("IMAP4rev2");
+    let name = "n".repeat(5000);
+    let tag = c.append(&name, &AppendOptions::default(), 3).unwrap();
+    assert_eq!(sent(&mut c), "A1 APPEND {5000}\r\n");
+    assert_eq!(c.poll().unwrap(), None);
+    assert_eq!(feed(&mut c, "+ go\r\n"), [Event::AppendReady { tag }]);
+    assert_eq!(sent(&mut c), format!("{name} {{3+}}\r\n"));
+
+    // Refused before the message was asked for: nothing of it is sent, and the session goes on.
+    let mut c = authenticated("IMAP4rev1");
+    c.append("a", &AppendOptions::default(), 3).unwrap();
+    let events = feed(&mut c, "A1 NO [TRYCREATE] no such mailbox\r\n");
+    assert_eq!(completed(&events), (CommandKind::Append, Status::No));
+    assert!(c.append_data(b"abc").is_err());
+    c.noop().unwrap();
+    // Answered while the message is owed, the two ends no longer agree where it ends.
+    for (caps, server) in [
+        ("IMAP4rev1", "+ go\r\nA1 NO stop\r\n"),
+        ("IMAP4rev1", "A1 OK done\r\n"),
+        ("IMAP4rev1 LITERAL+", "A1 NO too big\r\n"),
+    ] {
+        let mut c = authenticated(caps);
+        c.append("a", &AppendOptions::default(), 3).unwrap();
+        assert!(matches!(fails(&mut c, server), ClientError::Protocol(_)));
+        assert!(c.append_data(b"abc").is_err());
+    }
+    let mut c = authenticated("IMAP4rev1");
+    let bad = ClientError::Command(CommandError::BadToken);
+    assert_eq!(c.append("a", &AppendOptions::default(), 0), Err(bad));
+    for flags in [vec!["\\Recent".to_string()], vec!["a)\r\n".to_string()]] {
+        let options = AppendOptions { flags, date: None };
+        assert_eq!(c.append("a", &options, 1), Err(bad));
+    }
+    let mut late = options.clone();
+    late.date.as_mut().unwrap().hour = 24;
+    assert_eq!(c.append("a", &late, 1), Err(bad));
+    assert_eq!(sent(&mut c), "");
 }

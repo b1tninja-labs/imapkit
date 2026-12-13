@@ -1,6 +1,8 @@
 //! Garbage and truncation: whatever arrives, nothing panics and nothing grows without bound.
 
-use imapkit::{Client, CommandLine, Data, FrameEvent, Framer, Limits, Response, Transport};
+use imapkit::{
+    Client, CommandLine, Data, FrameEvent, Framer, Limits, Response, StatusItem, Transport,
+};
 
 struct Xorshift(u64);
 
@@ -52,6 +54,12 @@ const PIECES: &[&str] = &[
     "NIL",
     "BODY[",
     "TAG",
+    "STATUS ",
+    "ENABLED ",
+    "MESSAGES ",
+    "ALL ",
+    ":",
+    ",",
     "UIDNEXT ",
     "COPYUID ",
     "PERMANENTFLAGS ",
@@ -115,6 +123,14 @@ fn garbage_never_panics() {
         let _ = client.receive(b"* PREAUTH [CAPABILITY IMAP4rev2] x\r\n");
         let _ = client.poll();
         let _ = client.select(b"INBOX");
+        let _ = client.receive(&input);
+        while let Ok(Some(_)) = client.poll() {}
+        // The same with commands in flight that collect what arrives.
+        let mut client = Client::new(Transport::Tls, limits);
+        let _ = client.receive(b"* PREAUTH [CAPABILITY IMAP4rev2] x\r\n");
+        let _ = client.poll();
+        let _ = client.list("", "*");
+        let _ = client.status("x", &[StatusItem::Messages]);
         let _ = client.receive(&input);
         while let Ok(Some(_)) = client.poll() {}
     }

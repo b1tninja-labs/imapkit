@@ -1,4 +1,9 @@
-//! The client end of a session (RFC 9051 section 3), one command in flight at a time.
+//! The client end of a session (RFC 9051 section 3).
+//!
+//! Several commands may be in flight. The combinations that RFC 9051 section 5.5 calls ambiguous are refused
+//! before anything is written: a command that changes the session's state travels alone, a command with message
+//! sequence numbers waits for everything but `FETCH`, `STORE` and `SEARCH`, one `LIST` and one `SEARCH` are
+//! collected at a time, and nothing is sent while a literal or an exchange is waiting for the server.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -6,6 +11,12 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use mxkit_core::base64;
+
+mod collect;
+mod commands;
+
+pub use collect::{Reply, SearchResult};
+pub use commands::{AppendOptions, MailboxName, StatusItem, StoreAction};
 
 use crate::command::{Command, CommandError, Encoding, NonSync};
 use crate::error::Error;
@@ -41,16 +52,83 @@ pub enum State {
 pub enum CommandKind {
     /// `CAPABILITY`.
     Capability,
+    /// `NOOP`.
+    Noop,
     /// `STARTTLS`.
     StartTls,
     /// `LOGIN`.
     Login,
     /// `AUTHENTICATE`.
     Authenticate,
+    /// `ENABLE`.
+    Enable,
     /// `SELECT`.
     Select,
+    /// `EXAMINE`.
+    Examine,
+    /// `LIST`.
+    List,
+    /// `STATUS`.
+    Status,
+    /// `APPEND`.
+    Append,
+    /// `FETCH`.
+    Fetch,
+    /// `STORE`.
+    Store,
+    /// `COPY`.
+    Copy,
+    /// `SEARCH`.
+    Search,
+    /// `UID FETCH`.
+    UidFetch,
+    /// `UID STORE`.
+    UidStore,
+    /// `UID COPY`.
+    UidCopy,
+    /// `UID SEARCH`.
+    UidSearch,
+    /// `EXPUNGE`.
+    Expunge,
+    /// `CLOSE`.
+    Close,
+    /// `UNSELECT`.
+    Unselect,
     /// `LOGOUT`.
     Logout,
+}
+
+impl CommandKind {
+    /// Whether it changes the session's state, so that nothing may be in flight beside it.
+    fn travels_alone(self) -> bool {
+        matches!(
+            self,
+            Self::StartTls
+                | Self::Login
+                | Self::Authenticate
+                | Self::Enable
+                | Self::Select
+                | Self::Examine
+                | Self::Close
+                | Self::Unselect
+                | Self::Logout
+        )
+    }
+
+    /// Whether the server sends no `EXPUNGE` while it is in progress (RFC 9051 section 5.5).
+    fn keeps_sequence_numbers(self) -> bool {
+        matches!(self, Self::Fetch | Self::Store | Self::Search)
+    }
+}
+
+/// The tag of one command, which its [`Event::Completed`] carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Tag(u64);
+
+impl fmt::Display for Tag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "A{}", self.0)
+    }
 }
 
 /// What is known of the selected mailbox.
@@ -79,10 +157,19 @@ pub enum Event {
     Data(Data),
     /// The command ended.
     Completed {
+        /// The tag that sending it returned.
+        tag: Tag,
         /// Which command.
         command: CommandKind,
         /// Its condition, code and text.
         line: StatusLine,
+        /// What the server sent in answer to a command that collects it.
+        reply: Reply,
+    },
+    /// The server is ready for the message of an `APPEND`: give it to [`Client::append_data`].
+    AppendReady {
+        /// The `APPEND`.
+        tag: Tag,
     },
     /// An `AUTHENTICATE` challenge in base64, not yet decoded. Answer with [`Client::respond`] or
     /// [`Client::cancel`].
@@ -154,7 +241,7 @@ impl From<CommandError> for ClientError {
 
 #[derive(Clone)]
 struct Pending {
-    tag: String,
+    tag: Tag,
     kind: CommandKind,
     /// Chunks still waiting for a continuation request.
     chunks: VecDeque<Vec<u8>>,
@@ -164,6 +251,39 @@ struct Pending {
     challenged: bool,
     /// Whether the server sent capabilities since the command was issued.
     capabilities_seen: bool,
+    /// The message of an `APPEND` that is not all written yet.
+    upload: Option<Upload>,
+    /// What has been collected for the command.
+    reply: Reply,
+    /// The octets that `reply` holds.
+    held: usize,
+    /// The mailbox a `STATUS` asked about, as written.
+    mailbox: Vec<u8>,
+    /// Whether an `ENABLE` was answered with `ENABLED IMAP4rev2`.
+    enabled: bool,
+}
+
+/// Where the session stands with `ENABLE IMAP4rev2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Enabling {
+    /// Not on, and it may still be asked for.
+    Possible,
+    /// On.
+    Rev2,
+    /// Not on, and a mailbox was selected, after which `ENABLE` may not be sent.
+    TooLate,
+}
+
+/// The state of an `APPEND` literal.
+#[derive(Debug, Clone, Copy)]
+struct Upload {
+    remaining: u64,
+    /// Whether the server has to ask for it.
+    synchronizing: bool,
+    /// Whether the octets may be written now.
+    ready: bool,
+    /// Whether [`Event::AppendReady`] has been reported.
+    announced: bool,
 }
 
 /// An IMAP client session without the I/O.
@@ -180,7 +300,9 @@ pub struct Client {
     allow_cleartext: bool,
     capabilities: Option<Vec<String>>,
     mailbox: Option<Mailbox>,
-    pending: Option<Pending>,
+    /// The commands in flight, oldest first. Only the newest can be waiting for the server.
+    pending: VecDeque<Pending>,
+    enabling: Enabling,
     output: Vec<u8>,
     tags: u64,
     stream_over: Option<usize>,
@@ -192,7 +314,10 @@ impl fmt::Debug for Client {
         f.debug_struct("Client")
             .field("state", &self.state)
             .field("tls", &self.tls)
-            .field("pending", &self.pending.as_ref().map(|p| p.kind))
+            .field(
+                "pending",
+                &self.pending.iter().map(|p| p.kind).collect::<Vec<_>>(),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -210,7 +335,8 @@ impl Client {
             allow_cleartext: false,
             capabilities: None,
             mailbox: None,
-            pending: None,
+            pending: VecDeque::new(),
+            enabling: Enabling::Possible,
             output: Vec::new(),
             tags: 0,
             stream_over: None,
@@ -295,6 +421,9 @@ impl Client {
     pub fn poll(&mut self) -> Result<Option<Event>, ClientError> {
         self.alive()?;
         while !self.tls_pending {
+            if let Some(tag) = self.announce_upload() {
+                return Ok(Some(Event::AppendReady { tag }));
+            }
             let step = match self.framer.next_event() {
                 Ok(Some(FrameEvent::Frame(frame))) => Response::parse(&frame, &self.limits)
                     .map_err(ClientError::Wire)
@@ -345,8 +474,8 @@ impl Client {
     /// # Errors
     ///
     /// [`ClientError`] when a command cannot be sent now.
-    pub fn capability(&mut self) -> Result<(), ClientError> {
-        self.ready()?;
+    pub fn capability(&mut self) -> Result<Tag, ClientError> {
+        self.admit(CommandKind::Capability, false)?;
         self.send(CommandKind::Capability, &Command::new("CAPABILITY")?, None)
     }
 
@@ -356,8 +485,8 @@ impl Client {
     ///
     /// [`ClientError::State`] unless the session is unauthenticated, in clear text, and the server advertises
     /// `STARTTLS`.
-    pub fn starttls(&mut self) -> Result<(), ClientError> {
-        self.ready()?;
+    pub fn starttls(&mut self) -> Result<Tag, ClientError> {
+        self.admit(CommandKind::StartTls, false)?;
         if self.tls || self.state != State::NotAuthenticated {
             return Err(ClientError::State("STARTTLS"));
         }
@@ -374,8 +503,8 @@ impl Client {
     /// [`ClientError::Cleartext`] or [`ClientError::LoginDisabled`] as RFC 9051 section 6.2.3 requires;
     /// [`ClientError::State`] when the capabilities are unknown, so that `LOGINDISABLED` cannot be ruled out;
     /// [`ClientError::Command`] for CR, LF or NUL.
-    pub fn login(&mut self, user: &[u8], password: &[u8]) -> Result<(), ClientError> {
-        self.ready()?;
+    pub fn login(&mut self, user: &[u8], password: &[u8]) -> Result<Tag, ClientError> {
+        self.admit(CommandKind::Login, false)?;
         if self.state != State::NotAuthenticated {
             return Err(ClientError::State("LOGIN"));
         }
@@ -404,8 +533,8 @@ impl Client {
         &mut self,
         mechanism: &str,
         initial: Option<&[u8]>,
-    ) -> Result<(), ClientError> {
-        self.ready()?;
+    ) -> Result<Tag, ClientError> {
+        self.admit(CommandKind::Authenticate, false)?;
         if self.state != State::NotAuthenticated {
             return Err(ClientError::State("AUTHENTICATE"));
         }
@@ -421,7 +550,7 @@ impl Client {
             if text != b"=" && (text.is_empty() || base64::decode(text).is_err()) {
                 return Err(ClientError::Command(CommandError::BadToken));
             }
-            if self.has_capability("SASL-IR") || self.rev2_only() {
+            if self.has_capability("SASL-IR") || self.is_rev2() {
                 command = command.atom(&String::from_utf8_lossy(text))?;
             } else if text == b"=" {
                 held = Some(Vec::new());
@@ -453,42 +582,22 @@ impl Client {
         self.answer(b"*")
     }
 
-    /// Send `SELECT`. `mailbox` is the name as it goes on the wire.
-    ///
-    /// # Errors
-    ///
-    /// [`ClientError::State`] before authentication, and for a non-ASCII name unless the server speaks only
-    /// `IMAP4rev2` (a rev1 name must already be modified UTF-7); [`ClientError::Command`] for CR, LF or NUL.
-    pub fn select(&mut self, mailbox: &[u8]) -> Result<(), ClientError> {
-        self.ready()?;
-        if !matches!(self.state, State::Authenticated | State::Selected) {
-            return Err(ClientError::State("SELECT"));
-        }
-        if !mailbox.is_ascii() && !self.rev2_only() {
-            return Err(ClientError::State("non-ASCII mailbox name for IMAP4rev1"));
-        }
-        let command = Command::new("SELECT")?.astring(mailbox)?;
-        self.send(CommandKind::Select, &command, None)?;
-        self.mailbox = Some(Mailbox::default());
-        // RFC 9051 section 6.3.2: a failing SELECT leaves nothing selected, so nothing is from here on.
-        self.state = State::Authenticated;
-        Ok(())
-    }
-
     /// Send `LOGOUT`.
     ///
     /// # Errors
     ///
     /// [`ClientError`] when a command cannot be sent now.
-    pub fn logout(&mut self) -> Result<(), ClientError> {
-        self.ready()?;
+    pub fn logout(&mut self) -> Result<Tag, ClientError> {
+        self.admit(CommandKind::Logout, false)?;
         self.send(CommandKind::Logout, &Command::new("LOGOUT")?, None)
     }
 
-    /// Both revisions advertised means rev1 behaviour until `ENABLE` (RFC 9051 section 7.2.2), which the
-    /// session does not send yet.
-    fn rev2_only(&self) -> bool {
-        self.has_capability("IMAP4rev2") && !self.has_capability("IMAP4rev1")
+    /// Whether the session speaks `IMAP4rev2`: the server offers nothing else, or `ENABLE` chose it. Both
+    /// revisions advertised means rev1 behaviour until then (RFC 9051 section 7.2.2).
+    #[must_use]
+    pub fn is_rev2(&self) -> bool {
+        self.enabling == Enabling::Rev2
+            || (self.has_capability("IMAP4rev2") && !self.has_capability("IMAP4rev1"))
     }
 
     fn responses(&self) -> Framer {
@@ -504,8 +613,8 @@ impl Client {
         self.state == State::Selected
             || self
                 .pending
-                .as_ref()
-                .is_some_and(|p| p.kind == CommandKind::Select)
+                .iter()
+                .any(|p| matches!(p.kind, CommandKind::Select | CommandKind::Examine))
     }
 
     fn alive(&self) -> Result<(), ClientError> {
@@ -514,34 +623,54 @@ impl Client {
 
     fn fail<T>(&mut self, e: ClientError) -> Result<T, ClientError> {
         self.failed = Some(e);
-        self.pending = None;
+        self.pending.clear();
         self.output.clear();
         Err(e)
     }
 
-    fn ready(&self) -> Result<(), ClientError> {
+    /// Whether a command of this kind, holding message sequence numbers or not, may be written now.
+    fn admit(&self, kind: CommandKind, sequence: bool) -> Result<(), ClientError> {
         self.alive()?;
         if self.tls_pending {
             return Err(ClientError::State("TLS negotiation"));
         }
-        if self.pending.is_some() {
+        match self.state {
+            State::Greeting => return Err(ClientError::State("no greeting yet")),
+            State::Logout => return Err(ClientError::State("logged out")),
+            _ => {}
+        }
+        let alone = kind.travels_alone() || self.pending.iter().any(|p| p.kind.travels_alone());
+        if alone && !self.pending.is_empty() {
             return Err(ClientError::State("a command is in progress"));
         }
-        match self.state {
-            State::Greeting => Err(ClientError::State("no greeting yet")),
-            State::Logout => Err(ClientError::State("logged out")),
-            _ => Ok(()),
+        // RFC 9051 section 5.5: continuations are negotiated before any further command begins.
+        if self
+            .pending
+            .back()
+            .is_some_and(|p| !p.chunks.is_empty() || p.upload.is_some())
+        {
+            return Err(ClientError::State("a literal is waiting to be sent"));
         }
+        if sequence && !self.pending.iter().all(|p| p.kind.keeps_sequence_numbers()) {
+            return Err(ClientError::State(
+                "message sequence numbers are ambiguous while that command is in progress",
+            ));
+        }
+        let search = |k| matches!(k, CommandKind::Search | CommandKind::UidSearch);
+        let twice = self.pending.iter().any(|p| {
+            (kind == CommandKind::List && p.kind == kind) || (search(kind) && search(p.kind))
+        });
+        if twice {
+            return Err(ClientError::State(
+                "its responses could not be told from those of the command in progress",
+            ));
+        }
+        Ok(())
     }
 
-    fn send(
-        &mut self,
-        kind: CommandKind,
-        command: &Command,
-        initial: Option<Vec<u8>>,
-    ) -> Result<(), ClientError> {
-        let rev2 = self.rev2_only();
-        let encoding = Encoding {
+    fn encoding(&self) -> Encoding {
+        let rev2 = self.is_rev2();
+        Encoding {
             non_sync: if self.has_capability("LITERAL+") {
                 NonSync::Any
             } else if self.has_capability("LITERAL-") || rev2 {
@@ -550,25 +679,60 @@ impl Client {
                 NonSync::Never
             },
             utf8_quoted: rev2,
-        };
-        let tag = alloc::format!("A{}", self.tags + 1);
-        let mut chunks: VecDeque<_> = command.encode(&tag, encoding)?.into();
+        }
+    }
+
+    fn send(
+        &mut self,
+        kind: CommandKind,
+        command: &Command,
+        initial: Option<Vec<u8>>,
+    ) -> Result<Tag, ClientError> {
+        let tag = alloc::format!("{}", Tag(self.tags + 1));
+        let chunks = command.encode(&tag, self.encoding())?;
+        Ok(self.launch(kind, chunks.into(), initial))
+    }
+
+    /// Write the first chunk of an encoded command and remember it.
+    fn launch(
+        &mut self,
+        kind: CommandKind,
+        mut chunks: VecDeque<Vec<u8>>,
+        initial: Option<Vec<u8>>,
+    ) -> Tag {
         self.tags += 1;
+        let tag = Tag(self.tags);
         self.output.extend(chunks.pop_front().unwrap_or_default());
-        self.pending = Some(Pending {
+        self.pending.push_back(Pending {
             tag,
             kind,
             chunks,
             initial,
             challenged: false,
             capabilities_seen: false,
+            upload: None,
+            reply: Reply::for_command(kind),
+            held: 0,
+            mailbox: Vec::new(),
+            enabled: false,
         });
-        Ok(())
+        tag
+    }
+
+    /// The tag of an `APPEND` whose message may now be written and has not been reported.
+    fn announce_upload(&mut self) -> Option<Tag> {
+        let p = self.pending.back_mut()?;
+        let upload = p.upload.as_mut()?;
+        if !upload.ready || upload.announced {
+            return None;
+        }
+        upload.announced = true;
+        Some(p.tag)
     }
 
     fn answer(&mut self, line: &[u8]) -> Result<(), ClientError> {
         self.alive()?;
-        match &mut self.pending {
+        match self.pending.back_mut() {
             Some(p) if p.challenged => {
                 p.challenged = false;
                 self.output.extend_from_slice(line);
@@ -581,7 +745,7 @@ impl Client {
 
     fn learn(&mut self, capabilities: &[String]) {
         self.capabilities = Some(capabilities.to_vec());
-        if let Some(p) = &mut self.pending {
+        for p in &mut self.pending {
             p.capabilities_seen = true;
         }
     }
@@ -593,7 +757,7 @@ impl Client {
         match response {
             Response::Continue(text) => self.continuation(text),
             Response::Tagged(t) => self.tagged(t).map(Some),
-            Response::Untagged(data) => Ok(self.untagged(data)),
+            Response::Untagged(data) => self.untagged(data),
         }
     }
 
@@ -631,11 +795,18 @@ impl Client {
     }
 
     fn continuation(&mut self, text: Vec<u8>) -> Result<Option<Event>, ClientError> {
-        let Some(p) = &mut self.pending else {
+        let Some(p) = self.pending.back_mut() else {
             return Err(ClientError::Protocol("continuation without a command"));
         };
         if let Some(chunk) = p.chunks.pop_front() {
             self.output.extend(chunk);
+            if let Some(upload) = p.upload.as_mut().filter(|_| p.chunks.is_empty()) {
+                upload.ready |= !upload.synchronizing;
+            }
+            return Ok(None);
+        }
+        if let Some(upload) = p.upload.as_mut().filter(|u| !u.ready) {
+            upload.ready = true;
             return Ok(None);
         }
         if p.kind != CommandKind::Authenticate || p.challenged {
@@ -654,12 +825,23 @@ impl Client {
     }
 
     fn tagged(&mut self, response: Tagged) -> Result<Event, ClientError> {
-        let Some(p) = self.pending.take().filter(|p| p.tag == response.tag) else {
+        let found = self
+            .pending
+            .iter()
+            .position(|p| alloc::format!("{}", p.tag) == response.tag);
+        let Some(p) = found.and_then(|i| self.pending.remove(i)) else {
             return Err(ClientError::Protocol("response for no command in progress"));
         };
         let mut line = response.line;
         self.screen(&mut line);
         let ok = line.status == Status::Ok;
+        // A refusal before the literal was asked for just drops it. Anything else leaves the server and the
+        // client disagreeing about where the message ends.
+        if p.upload.is_some_and(|u| ok || u.ready) {
+            return Err(ClientError::Protocol(
+                "APPEND ended before its message was sent",
+            ));
+        }
         let mut capabilities_seen = p.capabilities_seen;
         if let Some(Code::Capability(c)) = &line.code {
             self.capabilities = Some(c.clone());
@@ -685,33 +867,41 @@ impl Client {
                     self.capabilities = None;
                 }
             }
-            CommandKind::Select => {
+            CommandKind::Enable if ok && p.enabled => self.enabling = Enabling::Rev2,
+            CommandKind::Select | CommandKind::Examine => {
                 if ok {
                     self.state = State::Selected;
                     if let Some(m) = &mut self.mailbox {
-                        m.read_only = line.code == Some(Code::ReadOnly);
+                        m.read_only =
+                            p.kind == CommandKind::Examine || line.code == Some(Code::ReadOnly);
                     }
                 } else {
                     self.mailbox = None;
                 }
             }
+            CommandKind::Close | CommandKind::Unselect if ok => {
+                self.state = State::Authenticated;
+                self.mailbox = None;
+            }
             CommandKind::Logout if ok => self.state = State::Logout,
             _ => {}
         }
         Ok(Event::Completed {
+            tag: p.tag,
             command: p.kind,
             line,
+            reply: p.reply,
         })
     }
 
-    fn untagged(&mut self, mut data: Data) -> Option<Event> {
+    fn untagged(&mut self, mut data: Data) -> Result<Option<Event>, ClientError> {
         let authenticated = matches!(self.state, State::Authenticated | State::Selected);
         match &mut data {
             Data::Status(line) => {
                 self.screen(line);
                 if line.status == Status::Bye {
                     self.state = State::Logout;
-                    return Some(Event::Bye(line.clone()));
+                    return Ok(Some(Event::Bye(line.clone())));
                 }
                 if let Some(Code::Capability(c)) = &line.code {
                     self.learn(c);
@@ -720,11 +910,11 @@ impl Client {
                     line.code = None;
                 }
                 if line.status == Status::PreAuth {
-                    return None;
+                    return Ok(None);
                 }
             }
             Data::Capability(c) => self.learn(c),
-            _ if !authenticated => return None,
+            _ if !authenticated => return Ok(None),
             _ => {}
         }
         let open = self.mailbox_open();
@@ -739,12 +929,12 @@ impl Client {
                     | Data::Fetch { .. }
             )
         {
-            return None;
+            return Ok(None);
         }
         if let Some(m) = self.mailbox.as_mut().filter(|_| open) {
             track(m, &data);
         }
-        Some(Event::Data(data))
+        Ok(self.collect(data)?.map(Event::Data))
     }
 }
 
