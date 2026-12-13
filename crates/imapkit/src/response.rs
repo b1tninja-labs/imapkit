@@ -627,19 +627,26 @@ fn id_fields(list: &[Value]) -> Option<Vec<IdField>> {
         let [name, value] = pair else {
             return None;
         };
-        let name = match name {
-            Value::Quoted(s) | Value::Literal { data: s, .. } if s.len() <= ID_NAME => s,
-            _ => return None,
+        let (Value::Quoted(name) | Value::Literal { data: name, .. }) = name else {
+            return None;
         };
         let value = value.as_nstring()?;
-        if value.is_some_and(|v| v.len() > ID_VALUE)
-            || fields.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
-        {
-            return None;
-        }
         fields.push((name.clone(), value.map(<[u8]>::to_vec)));
     }
-    Some(fields)
+    within_id_limits(&fields).then_some(fields)
+}
+
+/// At most 30 fields, each name at most 30 octets and given once, each value at most 1024.
+pub(crate) fn within_id_limits(fields: &[IdField]) -> bool {
+    fields.len() <= ID_FIELDS
+        && fields.iter().enumerate().all(|(i, (name, value))| {
+            name.len() <= ID_NAME
+                && value.as_ref().is_none_or(|v| v.len() <= ID_VALUE)
+                && !fields
+                    .iter()
+                    .take(i)
+                    .any(|(n, _)| n.eq_ignore_ascii_case(name))
+        })
 }
 
 /// A quoted hierarchy delimiter or `NIL`.

@@ -9,7 +9,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | M1 | Wire grammar and client session | 50 | 0 |
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
-| M4 | Server side | 0 | 4 |
+| M4 | Server side | 1 | 3 |
 
 ## Order across the mail family
 
@@ -119,7 +119,7 @@ The same grammar from the other end.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
-| [open] | `imap.server.write`: Typed responses are written with CR and LF refused in every text. | RFC 9051 §7.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_server_write` |
+| [ok] | `imap.server.write`: Typed responses are written with CR and LF refused in every text. | RFC 9051 §7.1 | `crates/imapkit/tests/response.rs::nothing_is_written_that_would_end_a_line_or_read_back_as_something_else` |
 | [open] | `imap.server.session`: A server state machine accepts each command only in its states. | RFC 9051 §6.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_server_session` |
 | [open] | `imap.server.starttls`: A server discards or fails on data pipelined behind STARTTLS. | RFC 9051 §6.2.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_server_starttls` |
 | [open] | `imap.server.literal-reject`: An oversized synchronizing literal is answered with BAD and the session continues. | RFC 7888 §4 | `crates/imapkit/tests/roadmap_stubs.rs::imap_server_literal_reject` |

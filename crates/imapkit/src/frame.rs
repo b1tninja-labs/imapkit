@@ -70,6 +70,16 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// A frame of one line without a literal.
+    pub(crate) fn of_line(text: Vec<u8>) -> Self {
+        Self {
+            segments: alloc::vec![Segment {
+                text,
+                literal: None,
+            }],
+        }
+    }
+
     /// The first line, without CRLF and without a literal marker.
     #[must_use]
     pub fn line(&self) -> &[u8] {

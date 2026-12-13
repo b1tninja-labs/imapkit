@@ -22,6 +22,7 @@ mod response;
 mod search;
 mod utf7;
 mod value;
+mod write;
 
 /// The SASL mechanisms that [`Client::authenticate_sasl`] drives.
 pub use mxkit_sasl as sasl;
@@ -47,3 +48,4 @@ pub use response::{
 pub use search::{Date, DateTime, SearchKey};
 pub use utf7::{NameError, decode_mailbox_name, encode_mailbox_name};
 pub use value::Value;
+pub use write::ResponseError;

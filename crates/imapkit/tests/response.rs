@@ -1,7 +1,8 @@
 //! Typed responses, mostly from the examples of RFC 9051 section 7.
 
 use imapkit::{
-    Code, Data, Error, FrameEvent, Framer, Limits, Oversize, Response, Status, StatusLine, Value,
+    Code, Data, Error, Esearch, FetchItem, FrameEvent, Framer, Limits, MailboxList, MailboxStatus,
+    Namespace, Namespaces, Oversize, Response, ResponseError, Status, StatusLine, Tagged, Value,
 };
 
 fn parse_with(input: &[u8], limits: Limits) -> Result<Response, Error> {
@@ -337,5 +338,421 @@ fn malformed_responses_are_refused() {
             parse_with(bad.as_bytes(), Limits::default()).is_err(),
             "{bad:?}"
         );
+    }
+}
+
+/// Write it, read it back through the framer and the parser, and require the same value.
+fn round_trip(response: &Response) -> String {
+    let wire = response.encode().unwrap();
+    assert!(wire.ends_with(b"\r\n"));
+    let limits = Limits::default();
+    let mut framer = Framer::responses(limits);
+    framer.push(&wire);
+    let Some(FrameEvent::Frame(frame)) = framer.next_event().unwrap() else {
+        panic!("not one frame");
+    };
+    assert_eq!(framer.buffered(), 0);
+    assert_eq!(&Response::parse(&frame, &limits).unwrap(), response);
+    String::from_utf8_lossy(&wire).into_owned()
+}
+
+fn line(status: Status, code: Option<Code>, text: &str) -> StatusLine {
+    StatusLine {
+        status,
+        code,
+        text: text.into(),
+    }
+}
+
+fn entry(name: &[u8]) -> MailboxList {
+    MailboxList {
+        attributes: vec!["\\HasNoChildren".into(), "\\Sent".into()],
+        delimiter: Some(b'/'),
+        name: name.to_vec(),
+        extended: None,
+    }
+}
+
+fn session_data() -> Vec<Data> {
+    let namespace = Namespace {
+        prefix: Vec::new(),
+        delimiter: Some(b'/'),
+        extensions: vec![(b"X-PARAM".to_vec(), vec![b"a".to_vec(), b"b".to_vec()])],
+    };
+    let extended = MailboxList {
+        extended: Some(Value::List(vec![
+            Value::Quoted(b"CHILDINFO".to_vec()),
+            Value::List(vec![Value::Quoted(b"SUBSCRIBED".to_vec())]),
+        ])),
+        delimiter: None,
+        attributes: Vec::new(),
+        name: b"x".to_vec(),
+    };
+    vec![
+        Data::Capability(vec!["IMAP4rev2".into()]),
+        Data::Enabled(Vec::new()),
+        Data::Enabled(vec!["IMAP4rev2".into()]),
+        Data::Flags(vec!["\\Answered".into(), "$Forwarded".into()]),
+        Data::Lsub(entry(b"Sent")),
+        Data::List(extended),
+        Data::Search {
+            ids: vec![2, 5],
+            modseq: Some(917_162_500),
+        },
+        Data::Search {
+            ids: Vec::new(),
+            modseq: None,
+        },
+        Data::Esearch(Esearch {
+            tag: Some(b"A282".to_vec()),
+            uid: true,
+            min: Some(2),
+            max: Some(47),
+            count: Some(17),
+            all: Some("2,10:11".into()),
+            modseq: Some(12),
+            other: vec![("X-ONE".into(), Value::Atom(b"1".to_vec()))],
+        }),
+        Data::Namespace(Namespaces {
+            personal: vec![namespace.clone(), namespace],
+            other_users: Vec::new(),
+            shared: vec![Namespace {
+                prefix: b"Public/".to_vec(),
+                delimiter: None,
+                extensions: Vec::new(),
+            }],
+        }),
+        Data::Id(Vec::new()),
+        Data::Id(vec![
+            (b"name".to_vec(), Some(b"a \"b\" \\c".to_vec())),
+            (b"os".to_vec(), None),
+        ]),
+    ]
+}
+
+fn mailbox_data() -> Vec<Data> {
+    vec![
+        Data::MailboxStatus(MailboxStatus {
+            name: b"blurdybloop".to_vec(),
+            messages: Some(231),
+            recent: Some(0),
+            uid_next: Some(44292),
+            uid_validity: Some(1),
+            unseen: Some(3),
+            deleted: Some(4),
+            size: Some(1 << 40),
+            highest_mod_seq: Some(0),
+            other: vec![("APPENDLIMIT".into(), Value::Atom(b"9".to_vec()))],
+        }),
+        Data::MailboxStatus(MailboxStatus {
+            name: b"empty".to_vec(),
+            ..MailboxStatus::default()
+        }),
+        Data::Exists(23),
+        Data::Recent(1),
+        Data::Expunge(44),
+        Data::Vanished {
+            earlier: true,
+            uids: vec![(41, 41), (43, 116)],
+        },
+        Data::Vanished {
+            earlier: false,
+            uids: vec![(405, 405)],
+        },
+        Data::Fetch {
+            sequence: 12,
+            items: vec![
+                FetchItem {
+                    name: b"FLAGS".to_vec(),
+                    value: Value::List(vec![Value::Atom(b"\\Seen".to_vec())]),
+                },
+                FetchItem {
+                    name: b"BODY[HEADER.FIELDS (DATE \"X\")]<0>".to_vec(),
+                    value: Value::Literal {
+                        data: b"Date: x\r\nA1 OK {3}\r\n".to_vec(),
+                        binary: false,
+                    },
+                },
+                FetchItem {
+                    name: b"BINARY[1]".to_vec(),
+                    value: Value::Literal {
+                        data: b"\0\r\n".to_vec(),
+                        binary: true,
+                    },
+                },
+                FetchItem {
+                    name: b"ENVELOPE".to_vec(),
+                    value: Value::List(vec![Value::Atom(b"NIL".to_vec()), Value::List(vec![])]),
+                },
+            ],
+        },
+        Data::Other {
+            name: "XSOMETHING".into(),
+            values: vec![Value::Atom(b"1".to_vec()), Value::Quoted(b"a b".to_vec())],
+        },
+    ]
+}
+
+#[test]
+fn typed_responses_are_written_as_they_are_read() {
+    status_responses_are_written_as_they_are_read();
+    let mut data = session_data();
+    data.extend(mailbox_data());
+    // Mailbox names that are not atoms keep their value.
+    for name in [
+        &b""[..],
+        b"NIL",
+        b"a b",
+        b"a\"b\\",
+        b"x{5}",
+        b"a[",
+        b"a]",
+        "caf\u{e9}".as_bytes(),
+        b"\xff",
+        &[b'n'; 2000],
+    ] {
+        data.push(Data::List(entry(name)));
+    }
+    for d in data {
+        round_trip(&Response::Untagged(d));
+    }
+}
+
+fn status_responses_are_written_as_they_are_read() {
+    let codes = [
+        Code::Alert,
+        Code::BadCharset(vec!["UTF-8".into()]),
+        Code::BadCharset(Vec::new()),
+        Code::Capability(vec!["IMAP4rev2".into(), "AUTH=PLAIN".into()]),
+        Code::Parse,
+        Code::PermanentFlags(vec!["\\Seen".into(), "\\*".into()]),
+        Code::ReadOnly,
+        Code::ReadWrite,
+        Code::TryCreate,
+        Code::UidNext(4392),
+        Code::UidValidity(3_857_529_045),
+        Code::Unseen(12),
+        Code::AppendUid {
+            validity: 38505,
+            uids: "3955".into(),
+        },
+        Code::CopyUid {
+            validity: 38505,
+            source: "304,319:320".into(),
+            destination: "3956:3958".into(),
+        },
+        Code::Closed,
+        Code::HighestModSeq(715_194_045_007),
+        Code::NoModSeq,
+        Code::Modified("7,9".into()),
+        Code::Other {
+            name: "PRIVACYREQUIRED".into(),
+            arguments: None,
+        },
+    ];
+    for code in codes {
+        let text = "[not a code] with {5}";
+        round_trip(&Response::Untagged(Data::Status(line(
+            Status::Ok,
+            Some(code),
+            text,
+        ))));
+    }
+    let done = |status| {
+        round_trip(&Response::Tagged(Tagged {
+            tag: "A.1".into(),
+            line: line(status, None, "done {9}"),
+        }))
+    };
+    assert_eq!(done(Status::Ok), "A.1 OK done {9}\r\n");
+    done(Status::No);
+    done(Status::Bad);
+    round_trip(&Response::Continue(b"Ready".to_vec()));
+}
+
+fn status_data(code: Option<Code>, text: &str) -> Data {
+    Data::Status(line(Status::Ok, code, text))
+}
+
+fn other_data(name: &str, value: Value) -> Data {
+    Data::Other {
+        name: name.into(),
+        values: vec![value],
+    }
+}
+
+fn fetch_data(name: &str) -> Data {
+    Data::Fetch {
+        sequence: 1,
+        items: vec![FetchItem {
+            name: name.into(),
+            value: Value::Atom(b"1".to_vec()),
+        }],
+    }
+}
+
+#[test]
+fn nothing_is_written_that_would_end_a_line_or_read_back_as_something_else() {
+    no_text_may_hold_a_line_break();
+    only_a_completion_may_be_tagged();
+    nothing_outside_the_grammar_is_written();
+}
+
+fn no_text_may_hold_a_line_break() {
+    let namespaces = |prefix: &str| {
+        Data::Namespace(Namespaces {
+            personal: vec![Namespace {
+                prefix: prefix.into(),
+                delimiter: None,
+                extensions: Vec::new(),
+            }],
+            ..Namespaces::default()
+        })
+    };
+    for bad in ["\r", "\n", "\0"] {
+        let text = format!("a{bad}b");
+        for d in [
+            status_data(None, &text),
+            status_data(
+                Some(Code::Other {
+                    name: text.clone(),
+                    arguments: None,
+                }),
+                "",
+            ),
+            status_data(
+                Some(Code::Other {
+                    name: "X".into(),
+                    arguments: Some(text.clone()),
+                }),
+                "",
+            ),
+            status_data(Some(Code::Capability(vec![text.clone()])), ""),
+            Data::Capability(vec![text.clone()]),
+            Data::Flags(vec![text.clone()]),
+            Data::List(entry(text.as_bytes())),
+            Data::Id(vec![(b"name".to_vec(), Some(text.clone().into_bytes()))]),
+            Data::Id(vec![(text.clone().into_bytes(), None)]),
+            namespaces(&text),
+            fetch_data(&format!("BODY[{text}]")),
+            other_data(&text, Value::Atom(b"1".to_vec())),
+            other_data("X", Value::Atom(text.clone().into_bytes())),
+            other_data("X", Value::Quoted(text.clone().into_bytes())),
+        ] {
+            let got = Response::Untagged(d.clone()).encode();
+            assert_eq!(got, Err(ResponseError::ForbiddenOctet), "{d:?}");
+        }
+        assert_eq!(
+            Response::Continue(text.clone().into_bytes()).encode(),
+            Err(ResponseError::ForbiddenOctet)
+        );
+    }
+}
+
+fn only_a_completion_may_be_tagged() {
+    let tagged = |tag: &str, status| {
+        Response::Tagged(Tagged {
+            tag: tag.into(),
+            line: line(status, None, "x"),
+        })
+        .encode()
+    };
+    for (tag, status) in [
+        ("x\r\n* 1 EXPUNGE", Status::Ok),
+        ("", Status::Ok),
+        ("a b", Status::Ok),
+        ("+", Status::Ok),
+        ("*", Status::Ok),
+        ("A", Status::Bye),
+        ("A", Status::PreAuth),
+    ] {
+        assert!(tagged(tag, status).is_err(), "{tag:?} {status:?}");
+    }
+}
+
+fn nothing_outside_the_grammar_is_written() {
+    let deep = (0..70).fold(Value::List(Vec::new()), |v, _| Value::List(vec![v]));
+    for (d, error) in [
+        (status_data(None, "[ALERT] forged"), ResponseError::BadToken),
+        (
+            status_data(
+                Some(Code::Other {
+                    name: "X".into(),
+                    arguments: Some("a]".into()),
+                }),
+                "",
+            ),
+            ResponseError::BadToken,
+        ),
+        (
+            status_data(Some(Code::UidNext(0)), ""),
+            ResponseError::BadToken,
+        ),
+        (
+            status_data(Some(Code::Modified("1:*".into())), ""),
+            ResponseError::BadToken,
+        ),
+        (
+            Data::Capability(vec!["a b".into()]),
+            ResponseError::BadToken,
+        ),
+        (Data::Expunge(0), ResponseError::BadToken),
+        (
+            Data::Vanished {
+                earlier: false,
+                uids: vec![(5, 2)],
+            },
+            ResponseError::BadToken,
+        ),
+        (fetch_data("BODY[] x"), ResponseError::BadToken),
+        (fetch_data("A(B"), ResponseError::BadToken),
+        (
+            other_data("EXISTS 1", Value::Atom(b"1".to_vec())),
+            ResponseError::BadToken,
+        ),
+        (
+            other_data("ok", Value::Atom(b"1".to_vec())),
+            ResponseError::BadToken,
+        ),
+        (
+            other_data("7", Value::Atom(b"EXPUNGE".to_vec())),
+            ResponseError::BadToken,
+        ),
+        (
+            other_data("X", Value::Atom(b"{5}".to_vec())),
+            ResponseError::BadToken,
+        ),
+        (
+            other_data("X", Value::Atom(b"a b".to_vec())),
+            ResponseError::BadToken,
+        ),
+        (
+            other_data(
+                "X",
+                Value::Literal {
+                    data: vec![0],
+                    binary: false,
+                },
+            ),
+            ResponseError::ForbiddenOctet,
+        ),
+        (
+            other_data(
+                "X",
+                Value::Streamed {
+                    len: 5,
+                    binary: false,
+                },
+            ),
+            ResponseError::Unsupported,
+        ),
+        (other_data("X", deep), ResponseError::Unsupported),
+        (
+            Data::Id(vec![(vec![b'n'; 31], None)]),
+            ResponseError::BadToken,
+        ),
+    ] {
+        let got = Response::Untagged(d.clone()).encode();
+        assert_eq!(got, Err(error), "{d:?}");
     }
 }
