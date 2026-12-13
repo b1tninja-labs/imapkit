@@ -56,5 +56,5 @@ A completion carries the status the server gave, which real code checks before g
     cargo test
     cargo doc --no-deps
 
-`mxkit` must be checked out beside this repository. Minimum supported Rust version: 1.85 (see `docs/msrv.md`).
+`mxkit` and `cryptokit` (which `mxkit-sasl` uses) must be checked out beside this repository. Minimum supported Rust version: 1.85 (see `docs/msrv.md`).
 Contributing: `CONTRIBUTING.md`. Design: [PLAN.md](PLAN.md).
