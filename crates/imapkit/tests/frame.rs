@@ -246,7 +246,8 @@ fn a_large_body_is_delivered_in_pieces_without_holding_it() {
     input.extend_from_slice(
         b" FLAGS (\\Seen) BINARY[1] ~{20}\r\n\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0)\r\n",
     );
-    for step in [1, 7, 4096] {
+    // The last step pushes everything at once, which must still come out in pieces.
+    for step in [1, 7, 4096, input.len()] {
         let (events, peak) = stream(&input, step, limits);
         // At most a partial line and the last piece pushed: never the literal.
         assert!(peak <= 100 + step, "{peak} buffered at step {step}");
