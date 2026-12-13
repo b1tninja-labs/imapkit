@@ -146,6 +146,28 @@ pub struct MailboxStatus {
     pub other: Vec<(String, Value)>,
 }
 
+/// One namespace of a `NAMESPACE` response (RFC 2342 section 5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Namespace {
+    /// The prefix of its mailbox names as it is on the wire, which may be empty.
+    pub prefix: Vec<u8>,
+    /// Its hierarchy delimiter; `None` when its names are flat.
+    pub delimiter: Option<u8>,
+    /// Extensions: a name and its values.
+    pub extensions: Vec<(Vec<u8>, Vec<Vec<u8>>)>,
+}
+
+/// A `NAMESPACE` response. A class the server has none of (`NIL`) is empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Namespaces {
+    /// The user's own namespaces.
+    pub personal: Vec<Namespace>,
+    /// Other users' namespaces.
+    pub other_users: Vec<Namespace>,
+    /// Shared namespaces.
+    pub shared: Vec<Namespace>,
+}
+
 /// An `ESEARCH` response (RFC 9051 section 7.3.4).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Esearch {
@@ -198,6 +220,8 @@ pub enum Data {
     },
     /// `ESEARCH`.
     Esearch(Esearch),
+    /// `NAMESPACE`.
+    Namespace(Namespaces),
     /// `STATUS`.
     MailboxStatus(MailboxStatus),
     /// The number of messages in the mailbox.
@@ -436,6 +460,7 @@ fn data(c: &mut Cursor<'_>) -> Result<Data, Error> {
         "LSUB" => Data::Lsub(mailbox_list(c)?),
         "SEARCH" => search(c)?,
         "ESEARCH" => Data::Esearch(esearch(c)?),
+        "NAMESPACE" => Data::Namespace(namespaces(c)?),
         "STATUS" => Data::MailboxStatus(mailbox_status(c)?),
         _ => Data::Other {
             values: c.rest()?,
@@ -459,13 +484,70 @@ fn fetch(c: &mut Cursor<'_>, sequence: u32) -> Result<Data, Error> {
     Ok(Data::Fetch { sequence, items })
 }
 
+/// A quoted hierarchy delimiter or `NIL`.
+fn hierarchy_delimiter(value: &Value) -> Result<Option<u8>, Error> {
+    match value {
+        Value::Quoted(d) if d.len() == 1 => Ok(d.first().copied()),
+        v if v.is_nil() => Ok(None),
+        _ => Err(Error::Syntax("bad hierarchy delimiter")),
+    }
+}
+
+/// A `string`: quoted or a literal.
+fn string(value: Value) -> Result<Vec<u8>, Error> {
+    match value {
+        Value::Quoted(s) | Value::Literal { data: s, .. } => Ok(s),
+        _ => Err(Error::Syntax("expected a string")),
+    }
+}
+
+fn namespaces(c: &mut Cursor<'_>) -> Result<Namespaces, Error> {
+    Ok(Namespaces {
+        personal: namespace_class(next_value(c)?)?,
+        other_users: namespace_class(next_value(c)?)?,
+        shared: namespace_class(next_value(c)?)?,
+    })
+}
+
+/// `nil / "(" 1*namespace-descr ")"` (RFC 9051 section 9).
+fn namespace_class(value: Value) -> Result<Vec<Namespace>, Error> {
+    if value.is_nil() {
+        return Ok(Vec::new());
+    }
+    let descriptions = list_of(value)?;
+    if descriptions.is_empty() {
+        return Err(Error::Syntax("an empty namespace list"));
+    }
+    descriptions.into_iter().map(namespace).collect()
+}
+
+fn namespace(value: Value) -> Result<Namespace, Error> {
+    let short = Error::Syntax("a namespace needs a prefix and a delimiter");
+    let mut parts = list_of(value)?.into_iter();
+    let prefix = string(parts.next().ok_or(short)?)?;
+    let delimiter = hierarchy_delimiter(&parts.next().ok_or(short)?)?;
+    let mut extensions = Vec::new();
+    while let Some(name) = parts.next() {
+        let name = string(name)?;
+        let values = parts
+            .next()
+            .ok_or(Error::Syntax("namespace extension without values"))?;
+        let values: Vec<_> = list_of(values)?
+            .into_iter()
+            .map(string)
+            .collect::<Result<_, _>>()?;
+        extensions.push((name, values));
+    }
+    Ok(Namespace {
+        prefix,
+        delimiter,
+        extensions,
+    })
+}
+
 fn mailbox_list(c: &mut Cursor<'_>) -> Result<MailboxList, Error> {
     let attributes = atoms(list_of(next_value(c)?)?)?;
-    let delimiter = match next_value(c)? {
-        Value::Quoted(d) if d.len() == 1 => d.first().copied(),
-        v if v.is_nil() => None,
-        _ => return Err(Error::Syntax("bad hierarchy delimiter")),
-    };
+    let delimiter = hierarchy_delimiter(&next_value(c)?)?;
     let name = next_value(c)?
         .as_astring()
         .ok_or(Error::Syntax("expected a mailbox name"))?

@@ -3,7 +3,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{Client, ClientError, CommandKind, Enabling, Mailbox, State, Tag, Upload};
+use super::{Client, ClientError, CommandKind, Enabling, Mailbox, State, Tag, Turn, Upload};
 use crate::command::{Command, CommandError, NonSync};
 use crate::fetch::FetchAttribute;
 use crate::search::{DateTime, Needs, SearchKey};
@@ -278,6 +278,121 @@ impl Client {
         self.send(CommandKind::Expunge, &Command::new("EXPUNGE")?, None)
     }
 
+    /// Send `UID EXPUNGE`: remove the messages that are flagged `\Deleted` and have these UIDs, and no others
+    /// (RFC 4315 section 2.1). Without it, [`expunge`](Self::expunge) removes every message flagged `\Deleted`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] when the server has neither `UIDPLUS` nor `IMAP4rev2`, without a selected mailbox
+    /// or when a command cannot be sent now; [`ClientError::Command`] for a bad set.
+    pub fn uid_expunge(&mut self, set: &str) -> Result<Tag, ClientError> {
+        if !self.offers("UIDPLUS") {
+            self.alive()?;
+            return Err(ClientError::State("UIDPLUS is not advertised"));
+        }
+        let command = self.message_command(CommandKind::UidExpunge, "UID EXPUNGE", set)?;
+        self.send(CommandKind::UidExpunge, &command, None)
+    }
+
+    /// Send `MOVE`: move messages to another mailbox (RFC 6851). The server answers with an untagged
+    /// `OK [COPYUID]`, which arrives as [`Data::Status`], and a [`Data::Expunge`] for each message moved.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] when the server has neither `MOVE` nor `IMAP4rev2`, or when a command cannot be
+    /// sent now; [`ClientError::Command`] for a bad set or name.
+    ///
+    /// [`Data::Status`]: crate::Data::Status
+    /// [`Data::Expunge`]: crate::Data::Expunge
+    pub fn move_messages<'a>(
+        &mut self,
+        set: &str,
+        mailbox: impl Into<MailboxName<'a>>,
+    ) -> Result<Tag, ClientError> {
+        self.move_as(CommandKind::Move, "MOVE", set, mailbox.into())
+    }
+
+    /// Send `UID MOVE`: [`move_messages`](Self::move_messages) with a set of UIDs.
+    ///
+    /// # Errors
+    ///
+    /// As [`move_messages`](Self::move_messages).
+    pub fn uid_move<'a>(
+        &mut self,
+        set: &str,
+        mailbox: impl Into<MailboxName<'a>>,
+    ) -> Result<Tag, ClientError> {
+        self.move_as(CommandKind::UidMove, "UID MOVE", set, mailbox.into())
+    }
+
+    fn move_as(
+        &mut self,
+        kind: CommandKind,
+        name: &str,
+        set: &str,
+        mailbox: MailboxName<'_>,
+    ) -> Result<Tag, ClientError> {
+        if !self.offers("MOVE") {
+            self.alive()?;
+            return Err(ClientError::State("MOVE is not advertised"));
+        }
+        let command = self.message_command(kind, name, set)?;
+        let command = command.astring(&self.wire_name(mailbox)?)?;
+        self.send(kind, &command, None)
+    }
+
+    /// Send `IDLE` (RFC 9051 section 6.3.13). [`Event::Idling`] follows when the server accepts it; until then
+    /// and until the command completes, nothing else may be sent. End it with [`done`](Self::done).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] when the server has neither `IDLE` nor `IMAP4rev2`, before authentication or with
+    /// a command in progress.
+    ///
+    /// [`Event::Idling`]: crate::Event::Idling
+    pub fn idle(&mut self) -> Result<Tag, ClientError> {
+        self.in_authenticated(CommandKind::Idle)?;
+        if !self.offers("IDLE") {
+            return Err(ClientError::State("IDLE is not advertised"));
+        }
+        self.send(CommandKind::Idle, &Command::new("IDLE")?, None)
+    }
+
+    /// End the `IDLE` in progress by writing `DONE`.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] unless [`Event::Idling`] was reported and `DONE` not yet written.
+    ///
+    /// [`Event::Idling`]: crate::Event::Idling
+    pub fn done(&mut self) -> Result<(), ClientError> {
+        self.alive()?;
+        match self.pending.back_mut() {
+            Some(p) if p.kind == CommandKind::Idle && p.turn == Turn::Caller => {
+                p.turn = Turn::Done;
+                self.output.extend_from_slice(b"DONE\r\n");
+                Ok(())
+            }
+            _ => Err(ClientError::State("the server is not idling")),
+        }
+    }
+
+    /// Send `NAMESPACE` (RFC 2342). The answer is the completion's [`Reply::Namespace`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] when the server has neither `NAMESPACE` nor `IMAP4rev2`, before authentication or
+    /// when a command cannot be sent now.
+    ///
+    /// [`Reply::Namespace`]: crate::Reply::Namespace
+    pub fn namespace(&mut self) -> Result<Tag, ClientError> {
+        self.in_authenticated(CommandKind::Namespace)?;
+        if !self.offers("NAMESPACE") {
+            return Err(ClientError::State("NAMESPACE is not advertised"));
+        }
+        self.send(CommandKind::Namespace, &Command::new("NAMESPACE")?, None)
+    }
+
     /// Send `LIST` with a reference and a pattern, in which `*` matches anything and `%` anything but the
     /// hierarchy delimiter. The mailboxes come back together in the completion's [`Reply::List`].
     ///
@@ -380,7 +495,11 @@ impl Client {
     ) -> Result<Command, ClientError> {
         let uid = matches!(
             kind,
-            CommandKind::UidFetch | CommandKind::UidStore | CommandKind::UidCopy
+            CommandKind::UidFetch
+                | CommandKind::UidStore
+                | CommandKind::UidCopy
+                | CommandKind::UidExpunge
+                | CommandKind::UidMove
         );
         // `$` is the saved result, not sequence numbers.
         self.in_selected(kind, !uid && set != "$")?;

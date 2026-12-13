@@ -27,8 +27,8 @@ mod value;
 pub use mxkit_sasl as sasl;
 
 pub use client::{
-    AppendOptions, Client, ClientError, CommandKind, Event, Mailbox, MailboxName, Reply,
-    SearchResult, State, StatusItem, StoreAction, Tag, Transport,
+    AppendOptions, Client, ClientError, CommandKind, Event, IDLE_RENEW_AFTER, Mailbox, MailboxName,
+    Reply, SearchResult, State, StatusItem, StoreAction, Tag, Transport,
 };
 pub use command::{Command, CommandError, CommandLine, Encoding, NonSync};
 pub use error::{Error, Oversize};
@@ -40,8 +40,8 @@ pub use message::{
 };
 pub use mxkit_core::LineError;
 pub use response::{
-    Code, Data, Esearch, FetchItem, MailboxList, MailboxStatus, Response, Status, StatusLine,
-    Tagged,
+    Code, Data, Esearch, FetchItem, MailboxList, MailboxStatus, Namespace, Namespaces, Response,
+    Status, StatusLine, Tagged,
 };
 pub use search::{Date, DateTime, SearchKey};
 pub use utf7::{NameError, decode_mailbox_name, encode_mailbox_name};

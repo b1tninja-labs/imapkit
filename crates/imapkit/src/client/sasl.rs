@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 use mxkit_core::base64;
 use mxkit_sasl::ClientMechanism;
 
-use super::{Client, ClientError, CommandKind, State, Tag};
+use super::{Client, ClientError, CommandKind, State, Tag, Turn};
 use crate::command::{Command, CommandError};
 
 /// The most challenges answered before the exchange is abandoned. The mechanisms allowed here need two.
@@ -221,8 +221,8 @@ impl Client {
     fn answer(&mut self, line: &[u8]) -> Result<(), ClientError> {
         self.alive()?;
         match self.pending.back_mut() {
-            Some(p) if p.challenged => {
-                p.challenged = false;
+            Some(p) if p.turn == Turn::Caller && p.kind == CommandKind::Authenticate => {
+                p.turn = Turn::Server;
                 self.output.extend_from_slice(line);
                 self.output.extend_from_slice(b"\r\n");
                 Ok(())

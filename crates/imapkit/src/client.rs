@@ -9,6 +9,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
+use core::time::Duration;
 
 mod collect;
 mod commands;
@@ -21,6 +22,10 @@ use crate::command::{Command, CommandError, Encoding, NonSync};
 use crate::error::Error;
 use crate::frame::{FrameEvent, Framer, Limits};
 use crate::response::{Code, Data, Response, Status, StatusLine, Tagged};
+
+/// How long an `IDLE` may run before it is ended and sent again, so that the server does not log the client off
+/// (RFC 9051 section 6.3.13 asks for at least every 29 minutes).
+pub const IDLE_RENEW_AFTER: Duration = Duration::from_secs(29 * 60);
 
 /// How the connection is protected when the session starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +100,16 @@ pub enum CommandKind {
     Unselect,
     /// `LOGOUT`.
     Logout,
+    /// `IDLE`.
+    Idle,
+    /// `NAMESPACE`.
+    Namespace,
+    /// `UID EXPUNGE`.
+    UidExpunge,
+    /// `MOVE`.
+    Move,
+    /// `UID MOVE`.
+    UidMove,
 }
 
 impl CommandKind {
@@ -111,6 +126,7 @@ impl CommandKind {
                 | Self::Close
                 | Self::Unselect
                 | Self::Logout
+                | Self::Idle
         )
     }
 
@@ -169,6 +185,15 @@ pub enum Event {
     AppendReady {
         /// The `APPEND`.
         tag: Tag,
+    },
+    /// The server accepted `IDLE` and now reports changes as they happen. End it with [`Client::done`], at the
+    /// latest after `renew_within` ([`IDLE_RENEW_AFTER`]), and send [`Client::idle`] again to go on. The
+    /// session has no clock: the caller keeps the time.
+    Idling {
+        /// The `IDLE`.
+        tag: Tag,
+        /// The longest it should run.
+        renew_within: Duration,
     },
     /// An `AUTHENTICATE` challenge in base64, not yet decoded. Answer with [`Client::respond`] or
     /// [`Client::cancel`].
@@ -252,8 +277,8 @@ struct Pending {
     chunks: VecDeque<Vec<u8>>,
     /// An initial response held back because the server lacks `SASL-IR`.
     initial: Option<Vec<u8>>,
-    /// Whether a challenge is waiting for an answer.
-    challenged: bool,
+    /// Whose move it is in an exchange of continuations: an `AUTHENTICATE` or an `IDLE`.
+    turn: Turn,
     /// Whether the server sent capabilities since the command was issued.
     capabilities_seen: bool,
     /// The message of an `APPEND` that is not all written yet.
@@ -268,6 +293,16 @@ struct Pending {
     enabled: bool,
     /// The mechanism that answers the challenges of an `AUTHENTICATE`.
     sasl: Option<sasl::Exchange>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// The server has not asked for anything.
+    Server,
+    /// Its continuation waits for the caller: a challenge to answer, or `IDLE` to end.
+    Caller,
+    /// `DONE` was written; no further continuation belongs to this command.
+    Done,
 }
 
 /// Where the session stands with `ENABLE IMAP4rev2`.
@@ -604,9 +639,11 @@ impl Client {
             ));
         }
         let search = |k| matches!(k, CommandKind::Search | CommandKind::UidSearch);
-        let twice = self.pending.iter().any(|p| {
-            (kind == CommandKind::List && p.kind == kind) || (search(kind) && search(p.kind))
-        });
+        let single = matches!(kind, CommandKind::List | CommandKind::Namespace);
+        let twice = self
+            .pending
+            .iter()
+            .any(|p| (single && p.kind == kind) || (search(kind) && search(p.kind)));
         if twice {
             return Err(ClientError::State(
                 "its responses could not be told from those of the command in progress",
@@ -655,7 +692,7 @@ impl Client {
             kind,
             chunks,
             initial,
-            challenged: false,
+            turn: Turn::Server,
             capabilities_seen: false,
             upload: None,
             reply: Reply::for_command(kind),
@@ -744,7 +781,14 @@ impl Client {
             upload.ready = true;
             return Ok(None);
         }
-        if p.kind != CommandKind::Authenticate || p.challenged {
+        if p.kind == CommandKind::Idle && p.turn == Turn::Server {
+            p.turn = Turn::Caller;
+            return Ok(Some(Event::Idling {
+                tag: p.tag,
+                renew_within: IDLE_RENEW_AFTER,
+            }));
+        }
+        if p.kind != CommandKind::Authenticate || p.turn != Turn::Server {
             return Err(ClientError::Protocol("unexpected continuation"));
         }
         if let Some(initial) = p.initial.take() {
@@ -762,7 +806,7 @@ impl Client {
             self.output.extend_from_slice(b"\r\n");
             return Ok(None);
         }
-        p.challenged = true;
+        p.turn = Turn::Caller;
         Ok(Some(Event::Challenge(text)))
     }
 

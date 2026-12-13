@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use super::{Client, ClientError, CommandKind, Pending};
 use crate::error::{Error, Oversize};
-use crate::response::{Data, MailboxList, MailboxStatus};
+use crate::response::{Data, MailboxList, MailboxStatus, Namespaces};
 use crate::value::{Value, number};
 
 /// What the server sent in answer to the command that completed.
@@ -19,6 +19,8 @@ pub enum Reply {
     Status(MailboxStatus),
     /// What a `SEARCH` or `UID SEARCH` matched.
     Search(SearchResult),
+    /// The answer to a `NAMESPACE`.
+    Namespace(Namespaces),
 }
 
 impl Reply {
@@ -133,6 +135,19 @@ impl Client {
                         Ok(None)
                     }
                     None => Ok(Some(Data::MailboxStatus(status))),
+                }
+            }
+            Data::Namespace(namespaces) => {
+                let asked = self
+                    .pending
+                    .iter_mut()
+                    .find(|p| p.kind == CommandKind::Namespace);
+                match asked {
+                    Some(p) => {
+                        p.reply = Reply::Namespace(namespaces);
+                        Ok(None)
+                    }
+                    None => Ok(Some(Data::Namespace(namespaces))),
                 }
             }
             Data::Search { ids, modseq } => {

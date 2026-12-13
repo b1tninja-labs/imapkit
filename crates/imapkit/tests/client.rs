@@ -1,13 +1,15 @@
 //! The client session against scripted transcripts, mostly the RFCs' examples.
 
+use core::time::Duration;
 use imapkit::sasl::{
     self, ClientMechanism, ExternalClient, MIN_ITERATIONS, PlainClient, ScramClient,
     ScramCredentials, ScramHash, ScramMechanism, ScramServer,
 };
+
 use imapkit::{
     AppendOptions, Client, ClientError, Code, CommandError, CommandKind, Data, Date, DateTime,
-    Error, Event, FetchAttribute, Limits, Partial, Reply, SearchKey, Section, SectionText, State,
-    Status, StatusItem, StoreAction, Tag, Transport,
+    Error, Event, FetchAttribute, IDLE_RENEW_AFTER, Limits, Namespace, Namespaces, Partial, Reply,
+    SearchKey, Section, SectionText, State, Status, StatusItem, StoreAction, Tag, Transport,
 };
 use mxkit_core::base64;
 
@@ -1451,4 +1453,231 @@ fn a_mechanism_with_a_security_layer_is_refused() {
         Err(ClientError::Sasl(sasl::Error::Unexpected))
     );
     c.authenticate("cram-md5", None).unwrap();
+}
+
+/// An authenticated client with `INBOX` selected, its output taken.
+fn selected_with(caps: &str, exists: u32) -> Client {
+    let mut c = authenticated(caps);
+    let tag = c.select("INBOX").unwrap();
+    feed(&mut c, &format!("* {exists} EXISTS\r\n{tag} OK done\r\n"));
+    sent(&mut c);
+    assert_eq!(c.state(), State::Selected);
+    c
+}
+
+/// The data events among `events`.
+fn data_of(events: &[Event]) -> Vec<&Data> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Data(d) => Some(d),
+            _ => None,
+        })
+        .collect()
+}
+
+fn reply_of(events: &[Event]) -> &Reply {
+    match events.last() {
+        Some(Event::Completed { reply, line, .. }) if line.status == Status::Ok => reply,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn idle_delivers_updates_until_done_and_says_when_to_renew() {
+    let mut c = selected_with("IMAP4rev1", 3);
+    assert!(matches!(c.idle(), Err(ClientError::State(_))));
+    assert_eq!(sent(&mut c), "");
+
+    let mut c = selected_with("IMAP4rev1 IDLE", 3);
+    let tag = c.idle().unwrap();
+    assert_eq!(sent(&mut c), "A2 IDLE\r\n");
+    // Not before the server has asked for it.
+    assert!(matches!(c.done(), Err(ClientError::State(_))));
+    // RFC 9051 section 6.3.13: updates may precede the continuation.
+    let events = feed(&mut c, "* 2 EXPUNGE\r\n+ idling\r\n");
+    assert_eq!(
+        events,
+        [
+            Event::Data(Data::Expunge(2)),
+            Event::Idling {
+                tag,
+                renew_within: Duration::from_secs(29 * 60),
+            },
+        ]
+    );
+    assert_eq!(IDLE_RENEW_AFTER, Duration::from_secs(29 * 60));
+    // Nothing but DONE may be written now.
+    assert!(matches!(c.noop(), Err(ClientError::State(_))));
+    assert!(matches!(c.respond(b""), Err(ClientError::State(_))));
+    assert!(matches!(c.cancel(), Err(ClientError::State(_))));
+    assert_eq!(sent(&mut c), "");
+    let events = feed(&mut c, "* 4 EXISTS\r\n");
+    assert_eq!(data_of(&events), [&Data::Exists(4)]);
+    assert_eq!(c.mailbox().unwrap().exists, 4);
+
+    c.done().unwrap();
+    assert_eq!(sent(&mut c), "DONE\r\n");
+    assert!(matches!(c.done(), Err(ClientError::State(_))));
+    assert!(matches!(c.noop(), Err(ClientError::State(_))));
+    let events = feed(&mut c, "A2 OK IDLE terminated\r\n");
+    assert_eq!(completed(&events), (CommandKind::Idle, Status::Ok));
+    // Renewing is sending it again.
+    c.idle().unwrap();
+    assert_eq!(sent(&mut c), "A3 IDLE\r\n");
+    feed(&mut c, "+ idling\r\n");
+    assert!(matches!(
+        fails(&mut c, "+ again\r\n"),
+        ClientError::Protocol(_)
+    ));
+    assert!(c.done().is_err());
+
+    // A rev2 server has it without naming it, and may refuse.
+    let mut c = authenticated("IMAP4rev2");
+    c.idle().unwrap();
+    let events = feed(&mut c, "A1 NO not now\r\n");
+    assert_eq!(completed(&events), (CommandKind::Idle, Status::No));
+    assert!(c.done().is_err());
+    c.noop().unwrap();
+}
+
+#[test]
+fn namespace_is_sent_and_its_three_lists_typed() {
+    let mut c = authenticated("IMAP4rev1");
+    assert!(matches!(c.namespace(), Err(ClientError::State(_))));
+    assert_eq!(sent(&mut c), "");
+
+    let mut c = authenticated("IMAP4rev1 NAMESPACE");
+    c.namespace().unwrap();
+    assert_eq!(sent(&mut c), "A1 NAMESPACE\r\n");
+    assert!(matches!(c.namespace(), Err(ClientError::State(_))));
+    // RFC 2342 section 5, examples 5.4 and 5.6 together.
+    let events = feed(
+        &mut c,
+        "* NAMESPACE ((\"\" \"/\")(\"#mh/\" \"/\" \"X-PARAM\" (\"FLAG1\" \"FLAG2\"))) \
+         NIL ((\"#news.\" \".\")(\"#flat\" NIL))\r\n\
+         A1 OK NAMESPACE command completed\r\n",
+    );
+    let space = |prefix: &str, delimiter: Option<u8>| Namespace {
+        prefix: prefix.into(),
+        delimiter,
+        extensions: Vec::new(),
+    };
+    let mut mh = space("#mh/", Some(b'/'));
+    mh.extensions = vec![(
+        b"X-PARAM".to_vec(),
+        vec![b"FLAG1".to_vec(), b"FLAG2".to_vec()],
+    )];
+    assert_eq!(
+        reply_of(&events),
+        &Reply::Namespace(Namespaces {
+            personal: vec![space("", Some(b'/')), mh],
+            other_users: Vec::new(),
+            shared: vec![space("#news.", Some(b'.')), space("#flat", None)],
+        })
+    );
+    // One nobody asked for is reported as it comes.
+    let events = feed(&mut c, "* NAMESPACE NIL NIL NIL\r\n");
+    assert_eq!(data_of(&events), [&Data::Namespace(Namespaces::default())]);
+
+    for bad in [
+        "* NAMESPACE NIL NIL\r\n",
+        "* NAMESPACE () NIL NIL\r\n",
+        "* NAMESPACE ((\"\")) NIL NIL\r\n",
+        "* NAMESPACE ((INBOX \"/\")) NIL NIL\r\n",
+        "* NAMESPACE ((\"\" \"//\")) NIL NIL\r\n",
+        "* NAMESPACE ((\"\" \"/\" \"X\")) NIL NIL\r\n",
+        "* NAMESPACE ((\"\" \"/\" \"X\" \"y\")) NIL NIL\r\n",
+        "* NAMESPACE NIL NIL NIL NIL\r\n",
+    ] {
+        let mut c = authenticated("IMAP4rev2");
+        c.namespace().unwrap();
+        assert!(
+            matches!(fails(&mut c, bad), ClientError::Wire(_)),
+            "{bad:?}"
+        );
+    }
+}
+
+#[test]
+fn uid_expunge_needs_uidplus_or_rev2() {
+    let mut c = selected_with("IMAP4rev1", 9);
+    assert!(matches!(
+        c.uid_expunge("3000:3002"),
+        Err(ClientError::State(_))
+    ));
+    assert_eq!(sent(&mut c), "");
+
+    for caps in ["IMAP4rev1 UIDPLUS", "IMAP4rev2"] {
+        let mut c = selected_with(caps, 9);
+        c.uid_expunge("3000:3002,3010").unwrap();
+        assert_eq!(sent(&mut c), "A2 UID EXPUNGE 3000:3002,3010\r\n", "{caps}");
+        // RFC 9051 section 5.5: it renumbers, so sequence numbers wait.
+        assert!(matches!(
+            c.fetch("1", &[FetchAttribute::Flags]),
+            Err(ClientError::State(_))
+        ));
+        let events = feed(&mut c, "* 3 EXPUNGE\r\n* 3 EXPUNGE\r\nA2 OK done\r\n");
+        assert_eq!(completed(&events), (CommandKind::UidExpunge, Status::Ok));
+        assert_eq!(c.mailbox().unwrap().exists, 7);
+        assert!(matches!(
+            c.uid_expunge("0"),
+            Err(ClientError::Command(CommandError::BadToken))
+        ));
+        assert!(c.uid_expunge("1\r\nA9 DELETE x").is_err());
+        assert_eq!(sent(&mut c), "");
+    }
+    // It belongs to the selected state.
+    let mut c = authenticated("IMAP4rev2");
+    assert!(matches!(c.uid_expunge("1"), Err(ClientError::State(_))));
+}
+
+#[test]
+fn move_is_sent_when_advertised_and_its_responses_are_reported() {
+    let mut c = selected_with("IMAP4rev1 UIDPLUS", 30);
+    assert!(matches!(
+        c.uid_move("42:69", "foo"),
+        Err(ClientError::State(_))
+    ));
+    assert!(matches!(
+        c.move_messages("1", "foo"),
+        Err(ClientError::State(_))
+    ));
+    assert_eq!(sent(&mut c), "");
+
+    let mut c = selected_with("IMAP4rev1 MOVE", 30);
+    c.uid_move("42:69", "foo").unwrap();
+    assert_eq!(sent(&mut c), "A2 UID MOVE 42:69 foo\r\n");
+    assert!(matches!(
+        c.move_messages("1", "foo"),
+        Err(ClientError::State(_))
+    ));
+    // RFC 6851 section 3.3.
+    let events = feed(
+        &mut c,
+        "* OK [COPYUID 432432 42:69 1202:1229] Moved\r\n* 22 EXPUNGE\r\nA2 OK Done\r\n",
+    );
+    let data = data_of(&events);
+    assert!(matches!(
+        data[0],
+        Data::Status(line) if line.code == Some(Code::CopyUid {
+            validity: 432_432,
+            source: "42:69".into(),
+            destination: "1202:1229".into(),
+        })
+    ));
+    assert_eq!(data[1], &Data::Expunge(22));
+    assert_eq!(completed(&events), (CommandKind::UidMove, Status::Ok));
+    assert_eq!(c.mailbox().unwrap().exists, 29);
+
+    c.move_messages("1:3", "Sent Mail").unwrap();
+    assert_eq!(sent(&mut c), "A3 MOVE 1:3 \"Sent Mail\"\r\n");
+    let events = feed(&mut c, "A3 NO [TRYCREATE] no such mailbox\r\n");
+    assert_eq!(completed(&events), (CommandKind::Move, Status::No));
+    assert!(c.move_messages("1", "a\r\nb").is_err());
+    assert_eq!(sent(&mut c), "");
+
+    let mut c = selected_with("IMAP4rev2", 3);
+    c.move_messages("1", "Trash").unwrap();
+    assert_eq!(sent(&mut c), "A2 MOVE 1 Trash\r\n");
 }

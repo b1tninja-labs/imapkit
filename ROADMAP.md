@@ -8,7 +8,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 |---|---|---|---|
 | M1 | Wire grammar and client session | 50 | 0 |
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
-| M3 | Extensions | 0 | 10 |
+| M3 | Extensions | 4 | 6 |
 | M4 | Server side | 0 | 4 |
 
 ## Order across the mail family
@@ -102,10 +102,10 @@ What servers commonly advertise beyond the base protocol.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
-| [open] | `imap.ext.idle`: IDLE delivers updates until DONE, and the caller is told to renew it. | RFC 9051 §6.3.13 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_idle` |
-| [open] | `imap.ext.namespace`: NAMESPACE is sent and its three lists typed. | RFC 2342 §5 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_namespace` |
-| [open] | `imap.ext.uidplus`: UID EXPUNGE is sent only when UIDPLUS or rev2 is advertised. | RFC 4315 §3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_uidplus` |
-| [open] | `imap.ext.move`: MOVE is sent when advertised, with its untagged COPYUID and EXPUNGE responses. | RFC 6851 §3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_move` |
+| [ok] | `imap.ext.idle`: IDLE delivers updates until DONE, and the caller is told to renew it. | RFC 9051 §6.3.13 | `crates/imapkit/tests/client.rs::idle_delivers_updates_until_done_and_says_when_to_renew` |
+| [ok] | `imap.ext.namespace`: NAMESPACE is sent and its three lists typed. | RFC 2342 §5 | `crates/imapkit/tests/client.rs::namespace_is_sent_and_its_three_lists_typed` |
+| [ok] | `imap.ext.uidplus`: UID EXPUNGE is sent only when UIDPLUS or rev2 is advertised. | RFC 4315 §3 | `crates/imapkit/tests/client.rs::uid_expunge_needs_uidplus_or_rev2` |
+| [ok] | `imap.ext.move`: MOVE is sent when advertised, with its untagged COPYUID and EXPUNGE responses. | RFC 6851 §3 | `crates/imapkit/tests/client.rs::move_is_sent_when_advertised_and_its_responses_are_reported` |
 | [open] | `imap.ext.condstore`: CONDSTORE reports HIGHESTMODSEQ and MODSEQ and writes UNCHANGEDSINCE and CHANGEDSINCE. | RFC 7162 §3.1 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_condstore` |
 | [open] | `imap.ext.qresync`: QRESYNC resynchronizes with VANISHED after ENABLE. | RFC 7162 §3.2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_qresync` |
 | [open] | `imap.ext.id`: ID sends and reads field lists within the limits of the RFC. | RFC 2971 §3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_id` |
