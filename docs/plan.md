@@ -7,7 +7,8 @@ authority on sequencing; `../ROADMAP.md` governs the work itself.
 
 ## Depends on
 
-- `mxkit-core` (path). Proposed, not yet used: `mxkit-sasl` for AUTHENTICATE, `mxkit-message` for FETCH results, `tlskit` for STARTTLS in an I/O driver.
+- `mxkit-core` and `mxkit-sasl` (paths). Proposed, not yet used: `mxkit-message` for FETCH results, `tlskit` for
+  STARTTLS in an I/O driver.
 
 ## Consumed by
 

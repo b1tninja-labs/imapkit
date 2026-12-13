@@ -231,7 +231,8 @@ pub enum Event {
     /// and give [`Client::receive`] what was decompressed, beginning with `received`.
     Compress {
         /// The octets that already arrived behind the server's `OK`. They are compressed: decompress them
-        /// first.
+        /// first. A small compressed input can expand enormously: decompress in bounded pieces and
+        /// call [`Client::poll`] between them.
         received: Vec<u8>,
     },
     /// The server is closing the connection.

@@ -2,7 +2,7 @@
 
 The obligation matrix. A row is `[ok]` only when its test exists and runs; an `[open]` row has an ignored stub
 in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two against each other. Recorded
-2026-12-12.
+2026-12-12; M3 and M4 built 2026-12-13.
 
 | Milestone | Content | Rows ok | Rows open |
 |---|---|---|---|
@@ -133,4 +133,5 @@ The same grammar from the other end.
 - **D3. Response size defaults.** 1 MiB lines, 32 MiB literals, 64 MiB per response. A client that downloads
   large messages whole needs more. Recommendation: keep the defaults and do `imap.frame.stream` in M2 so that
   large bodies are fetched in pieces rather than raising them.
-- **D4. Server scope.** Recommendation: leave M4 until something in the portfolio needs an IMAP server.
+- **D4. Server scope.** Recommendation: leave M4 until something in the portfolio needs an IMAP server. M4 was
+  nevertheless built on 2026-12-13, as that day's assignment asked; it is the protocol end only.

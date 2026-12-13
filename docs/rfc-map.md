@@ -19,26 +19,26 @@ client handles both (RFC 9051 appendices A and E):
 
 | RFC | Title | Status | Obsoletes / updated by | Errata checked (which matter) | What we take from it | Milestone |
 |---|---|---|---|---|---|---|
-| 9051 | IMAP4rev2 | Proposed Standard | obsoletes 3501 | 3 verified: 7323 (the `BADCHARSET` list is parenthesized; applied), 8030 and 8863 (editorial). Unverified: 7343 (reported: missing SP after a code; accepted anyway), 9240 (held: `BODY[]<origin>` offset is number64; the tree keeps it as part of the name), 7246, 7518, 8001, 6826 | the protocol | M1 to M4 |
+| 9051 | IMAP4rev2 | Proposed Standard | obsoletes 3501 | 3 verified: 7323 (the `BADCHARSET` list is parenthesized; applied), 8030 and 8863 (editorial). Unverified: 7343 (reported: missing SP after a code; accepted anyway), 7593 (reported: the `SPECIAL-USE` `LIST` options were not carried into rev2; they need the capability here), 9240 (held: `BODY[]<origin>` offset is number64; the tree keeps it as part of the name), 7246, 7518, 8001, 6826 | the protocol; for the server end sections 6.1, 6.2, 6.2.1, 7.1, 7.5.1 and 9 read | M1 to M4 |
 | 3501 | IMAP4rev1 | Proposed Standard, **obsolete** | obsoleted by 9051; updated by 4466, 4469, 4551, 5032, 5182, 5738, 6186, 6858, 7817, 8314, 8437, 8474, 8996 | 2 verified: 3032 (`[UNSEEN]` is absent when nothing is unseen), 261 | what a rev1 server still sends; modified UTF-7 (section 5.1.3), `STATUS` items (6.3.10), `\Recent` (2.3.2) | M1, M2 |
-| 7888 | Non-synchronizing literals | Proposed Standard | obsoletes 2088 | none | `LITERAL+`, `LITERAL-`, the 4096-octet bound | M1 |
+| 7888 | Non-synchronizing literals | Proposed Standard | obsoletes 2088 | none | `LITERAL+`, `LITERAL-`, the 4096-octet bound; section 4 (refusing an oversized literal) read | M1 |
 | 4466 | Collected ABNF extensions | Proposed Standard | updated by 6237, 7377 | none; text not read | the shape of extended commands | M3 |
 | 4959 | SASL initial response | Proposed Standard | - | 1 verified (4052, editorial) | `AUTHENTICATE` with and without `SASL-IR` | M1 |
 | 4422 | SASL | Proposed Standard | obsoletes 2222 | none | sections 3, 3.1, 3.6, 3.7 and appendix A: names, success data, security layers; the mechanisms live in `mxkit-sasl` | M2 |
 | 8314 | Cleartext considered obsolete | Proposed Standard | updated by 8997 | 0 verified, 1 on file | implicit TLS on the imaps port; section 3.2 read | M1 |
 | 7817 | TLS server identity for email | Proposed Standard | - | none; text not read | the I/O driver's certificate check | driver |
 | 5530 | Response codes | Proposed Standard | - | 1 verified (6675, registry only) | codes, already listed in RFC 9051 section 7.1 | M1 |
-| 2971 | ID | Proposed Standard | - | none | `imap.ext.id` | M3 |
-| 2177 | IDLE | Proposed Standard | - | none; text not read | rev1 servers; rev2 text read in 9051 section 6.3.13 | M3 |
-| 2342 | NAMESPACE | Proposed Standard | updated by 4466 | 1 verified (8033, editorial) | `imap.ext.namespace` | M3 |
-| 4315 | UIDPLUS | Proposed Standard | obsoletes 2359 | none | `APPENDUID`, `COPYUID`, `UID EXPUNGE`; read from 9051 | M2, M3 |
-| 6851 | MOVE | Proposed Standard | - | none | `imap.ext.move` | M3 |
-| 7162 | CONDSTORE and QRESYNC | Proposed Standard | obsoletes 4551, 5162; updates 2683 | 1 verified (5055: a response code is followed by text in rev1 grammar; accepted either way) | mod-sequences; section 4 on command line length | M1 (line length), M3 |
-| 5161 | ENABLE | Proposed Standard | - | none | rev1 servers' `ENABLE`; section 3 read | M2 |
-| 5258 | LIST extensions | Proposed Standard | - | none | `imap.ext.list-extended` | M3 |
-| 5819 | LIST returning STATUS | Proposed Standard | - | 2 verified (examples only) | text not read | M3 |
-| 6154 | Special-use mailboxes | Proposed Standard | - | 0 verified, 5 on file | `imap.ext.special-use` | M3 |
-| 4978 | COMPRESS | Proposed Standard | - | 1 verified (1803, a tag in an example) | `imap.ext.compress`; DEFLATE comes from a sibling crate or the driver | M3 |
+| 2971 | ID | Proposed Standard | - | none | `imap.ext.id`; sections 3 and 4 read | M3 |
+| 2177 | IDLE | Proposed Standard | - | none; text not read | `imap.ext.idle`; section 3 read, and 9051 section 6.3.13 | M3 |
+| 2342 | NAMESPACE | Proposed Standard | updated by 4466 | 1 verified (8033, editorial) | `imap.ext.namespace`; sections 5 and 6 read | M3 |
+| 4315 | UIDPLUS | Proposed Standard | obsoletes 2359 | none | `APPENDUID`, `COPYUID`, `UID EXPUNGE`; sections 2.1 and 3 read | M2, M3 |
+| 6851 | MOVE | Proposed Standard | - | none | `imap.ext.move`; sections 3 and 4 read | M3 |
+| 7162 | CONDSTORE and QRESYNC | Proposed Standard | obsoletes 4551, 5162; updates 2683 | 1 verified (5055: a response code is followed by text in rev1 grammar; accepted either way). Reported: 8249 (no `*` in a `MODIFIED` set; refused here) | mod-sequences and resynchronization; sections 3.1, 3.2, 4 and 7 read | M1 (line length), M3 |
+| 5161 | ENABLE | Proposed Standard | - | none | `ENABLE` for rev1 servers and for `QRESYNC`; section 3 read | M2 |
+| 5258 | LIST extensions | Proposed Standard | - | none | `imap.ext.list-extended`; sections 3 and 6 read | M3 |
+| 5819 | LIST returning STATUS | Proposed Standard | - | 2 verified (examples only) | text not read; `LIST-STATUS` is not sent | M3 |
+| 6154 | Special-use mailboxes | Proposed Standard | - | 0 verified, 5 on file (5265 reported: the case of attribute names, matched without case here; 5581 reported: `SPECIAL-USE` without `LIST-EXTENDED`) | `imap.ext.special-use`; sections 2 and 6 read | M3 |
+| 4978 | COMPRESS | Proposed Standard | - | 1 verified (1803, a tag in an example) | `imap.ext.compress`; section 3 read. DEFLATE is the driver's | M3 |
 | 4731 | SEARCH return options | Proposed Standard | updated by 9394 | none; text not read | `ESEARCH`, read from 9051 section 7.3.4 | M1 |
 | 5182 | Referencing the last SEARCH | Proposed Standard | - | none; only the capability name read | `$` in a sequence set, capability `SEARCHRES` | M2 |
 | 3691 | UNSELECT | Proposed Standard | - | none; sections 1 and 2 read | rev1 servers | M2 |

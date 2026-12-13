@@ -1,6 +1,7 @@
 # imapkit
 
-A sans-I/O IMAP protocol library in Rust: `IMAP4rev2` (RFC 9051), with what a client needs for `IMAP4rev1` servers.
+A sans-I/O IMAP protocol library in Rust: `IMAP4rev2` (RFC 9051), with what a client needs for `IMAP4rev1` servers,
+and the protocol of a server.
 `no_std` + `alloc`, no `unsafe`, no third-party dependency. Not published; early.
 
 ## What works
@@ -15,8 +16,18 @@ A sans-I/O IMAP protocol library in Rust: `IMAP4rev2` (RFC 9051), with what a cl
   `SEARCH` and their `UID` forms, `EXPUNGE`, `CLOSE`, `UNSELECT`, `NOOP`, `CAPABILITY`, `LOGOUT`.
 - Several commands in flight, with the ambiguous combinations of RFC 9051 section 5.5 refused.
 - Mailbox names as text, written in modified UTF-7 or UTF-8 as the server's revision asks.
+- Extensions in the client, each only when the server announces it: `IDLE`, `NAMESPACE`, `UIDPLUS`, `MOVE`,
+  `CONDSTORE`, `QRESYNC`, `ID`, `LIST-EXTENDED`, `SPECIAL-USE` and `COMPRESS` (the driver does the compressing).
+- A server end: it takes each command only in the states that allow it, handles `STARTTLS`, `LOGOUT`, `IDLE` and
+  SASL continuations, refuses passwords in clear, answers an oversized synchronizing literal with `BAD`, and writes
+  typed responses without letting a value end a line. It holds no mail: the application carries out the commands.
 
-What does not work yet is the `[open]` rows of [ROADMAP.md](ROADMAP.md): the extensions of M3 and the server side.
+## What does not work
+
+- Nothing has been run against another implementation, over real TLS or through a real DEFLATE stream.
+- No `LIST-STATUS`, `SORT`, `THREAD`, `QUOTA`, `ACL` or `METADATA`; the server answers any command it does not know
+  with `BAD`, and an application cannot add one.
+- The limits of each milestone are in [PLAN.md](PLAN.md).
 
 ## Use
 
@@ -48,6 +59,32 @@ loop {
 ```
 
 A completion carries the status the server gave, which real code checks before going on.
+
+The server end is driven the same way:
+
+```rust,ignore
+let mut config = ServerConfig::default();
+config.capabilities = vec!["AUTH=PLAIN".into(), "SASL-IR".into()];
+let mut server = Server::new(Transport::Tls, config, Limits::default())?;
+loop {
+    write_to_socket(&server.take_output())?;
+    server.receive(&read_from_socket()?)?;
+    while let Some(event) = server.poll()? {
+        match event {
+            ServerEvent::Command(command) => {
+                // Send what it asks for with `server.send`, then end it.
+                let status = carry_out(&command, &mut server)?;
+                server.complete(status, None, "done")?;
+            }
+            ServerEvent::Logout => return write_to_socket(&server.take_output()),
+            other => handle(other),
+        }
+    }
+}
+```
+
+`ServerEvent::StartTls`, `Idle` and `AuthResponse` need the handling their documentation gives. After an error,
+send what `take_output` still holds, which is the `BYE`, and close.
 
 ## Develop
 
