@@ -16,7 +16,10 @@ mod commands;
 mod sasl;
 
 pub use collect::{Reply, SearchResult};
-pub use commands::{AppendOptions, MailboxName, Qresync, SelectOptions, StatusItem, StoreAction};
+pub use commands::{
+    AppendOptions, ListReturn, ListSelect, MailboxName, Qresync, SelectOptions, StatusItem,
+    StoreAction,
+};
 
 use crate::command::{Command, CommandError, Encoding, NonSync};
 use crate::error::Error;
@@ -110,6 +113,10 @@ pub enum CommandKind {
     Move,
     /// `UID MOVE`.
     UidMove,
+    /// `ID`.
+    Id,
+    /// `COMPRESS`.
+    Compress,
 }
 
 impl CommandKind {
@@ -127,6 +134,7 @@ impl CommandKind {
                 | Self::Unselect
                 | Self::Logout
                 | Self::Idle
+                | Self::Compress
         )
     }
 
@@ -217,6 +225,15 @@ pub enum Event {
     LiteralData(Vec<u8>),
     /// STARTTLS was accepted. Negotiate TLS, then call [`Client::tls_established`].
     StartTls,
+    /// `COMPRESS DEFLATE` was accepted (RFC 4978 section 3): from here each direction is a DEFLATE stream,
+    /// under TLS where there is TLS. This crate neither compresses nor decompresses. Start the two streams,
+    /// call [`Client::compression_started`], and from then on compress what [`Client::take_output`] yields
+    /// and give [`Client::receive`] what was decompressed, beginning with `received`.
+    Compress {
+        /// The octets that already arrived behind the server's `OK`. They are compressed: decompress them
+        /// first.
+        received: Vec<u8>,
+    },
     /// The server is closing the connection.
     Bye(StatusLine),
 }
@@ -312,6 +329,15 @@ enum Turn {
     Done,
 }
 
+/// Whether the driver compresses (RFC 4978).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compression {
+    Off,
+    /// The server said `OK` and the driver has not yet confirmed the switch.
+    Switching,
+    On,
+}
+
 /// What `ENABLE` has turned on, and whether it may still be sent.
 #[derive(Debug, Clone, Copy, Default)]
 struct Enabled {
@@ -343,6 +369,7 @@ pub struct Client {
     state: State,
     tls: bool,
     tls_pending: bool,
+    compression: Compression,
     allow_cleartext: bool,
     capabilities: Option<Vec<String>>,
     mailbox: Option<Mailbox>,
@@ -379,6 +406,7 @@ impl Client {
             state: State::Greeting,
             tls: transport == Transport::Tls,
             tls_pending: false,
+            compression: Compression::Off,
             allow_cleartext: false,
             capabilities: None,
             mailbox: None,
@@ -452,10 +480,15 @@ impl Client {
     ///
     /// [`ClientError::PlaintextAfterStartTls`] between [`Event::StartTls`] and
     /// [`tls_established`](Self::tls_established), or the error that ended the session.
+    /// [`ClientError::State`], with nothing taken, between [`Event::Compress`] and
+    /// [`compression_started`](Self::compression_started).
     pub fn receive(&mut self, data: &[u8]) -> Result<(), ClientError> {
         self.alive()?;
         if self.tls_pending && !data.is_empty() {
             return self.fail(ClientError::PlaintextAfterStartTls);
+        }
+        if self.compression == Compression::Switching && !data.is_empty() {
+            return Err(ClientError::State("compression has not been started"));
         }
         self.framer.push(data);
         Ok(())
@@ -468,7 +501,7 @@ impl Client {
     /// [`ClientError`]; the session is over afterwards.
     pub fn poll(&mut self) -> Result<Option<Event>, ClientError> {
         self.alive()?;
-        while !self.tls_pending {
+        while !self.tls_pending && self.compression != Compression::Switching {
             if let Some(tag) = self.announce_upload() {
                 return Ok(Some(Event::AppendReady { tag }));
             }
@@ -517,6 +550,39 @@ impl Client {
         Ok(())
     }
 
+    /// The driver is compressing and decompressing, after [`Event::Compress`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] when `COMPRESS` was not just accepted.
+    pub fn compression_started(&mut self) -> Result<(), ClientError> {
+        self.alive()?;
+        if self.compression != Compression::Switching {
+            return Err(ClientError::State("no COMPRESS in progress"));
+        }
+        self.compression = Compression::On;
+        Ok(())
+    }
+
+    /// Send `COMPRESS DEFLATE` (RFC 4978). Nothing else may be sent until the server answered; on `OK`,
+    /// [`Event::Compress`] follows instead of a completion.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] when the server does not advertise `COMPRESS=DEFLATE`, compression is on already,
+    /// or a command is in progress.
+    pub fn compress(&mut self) -> Result<Tag, ClientError> {
+        self.admit(CommandKind::Compress, false)?;
+        if self.compression != Compression::Off {
+            return Err(ClientError::State("already compressing"));
+        }
+        if !self.has_capability("COMPRESS=DEFLATE") {
+            return Err(ClientError::State("COMPRESS=DEFLATE is not advertised"));
+        }
+        let command = Command::new("COMPRESS")?.atom("DEFLATE")?;
+        self.send(CommandKind::Compress, &command, None)
+    }
+
     /// Send `CAPABILITY`.
     ///
     /// # Errors
@@ -537,6 +603,10 @@ impl Client {
         self.admit(CommandKind::StartTls, false)?;
         if self.tls || self.state != State::NotAuthenticated {
             return Err(ClientError::State("STARTTLS"));
+        }
+        // TLS goes under the compression (RFC 4978 section 3), which a driver already compressing cannot do.
+        if self.compression != Compression::Off {
+            return Err(ClientError::State("STARTTLS after COMPRESS"));
         }
         if !self.has_capability("STARTTLS") {
             return Err(ClientError::State("STARTTLS is not advertised"));
@@ -620,6 +690,10 @@ impl Client {
         if self.tls_pending {
             return Err(ClientError::State("TLS negotiation"));
         }
+        // RFC 4978 section 3: the first command after COMPRESS is compressed.
+        if self.compression == Compression::Switching {
+            return Err(ClientError::State("compression has not been started"));
+        }
         match self.state {
             State::Greeting => return Err(ClientError::State("no greeting yet")),
             State::Logout => return Err(ClientError::State("logged out")),
@@ -643,7 +717,10 @@ impl Client {
             ));
         }
         let search = |k| matches!(k, CommandKind::Search | CommandKind::UidSearch);
-        let single = matches!(kind, CommandKind::List | CommandKind::Namespace);
+        let single = matches!(
+            kind,
+            CommandKind::List | CommandKind::Namespace | CommandKind::Id
+        );
         let twice = self
             .pending
             .iter()
@@ -863,6 +940,18 @@ impl Client {
                 self.capabilities = None;
                 return Ok(Event::StartTls);
             }
+            CommandKind::Compress if ok => {
+                // Output still waiting would be compressed, though the server cannot have seen the command.
+                if !self.output.is_empty() {
+                    return Err(ClientError::Protocol(
+                        "COMPRESS answered before it was sent",
+                    ));
+                }
+                self.compression = Compression::Switching;
+                return Ok(Event::Compress {
+                    received: self.framer.take_buffered(),
+                });
+            }
             CommandKind::Login | CommandKind::Authenticate if ok => {
                 self.state = State::Authenticated;
                 // Capabilities may differ now (section 7.2.2).
@@ -920,6 +1009,8 @@ impl Client {
                 }
             }
             Data::Capability(c) => self.learn(c),
+            // RFC 2971: ID is valid in any state, so the answer to one we sent is taken.
+            Data::Id(_) if self.pending.iter().any(|p| p.kind == CommandKind::Id) => {}
             _ if !authenticated => return Ok(None),
             _ => {}
         }

@@ -8,9 +8,9 @@ use imapkit::sasl::{
 
 use imapkit::{
     AppendOptions, Client, ClientError, Code, CommandError, CommandKind, Data, Date, DateTime,
-    Error, Event, FetchAttribute, IDLE_RENEW_AFTER, Limits, MessageData, Namespace, Namespaces,
-    Partial, Qresync, Reply, SearchKey, Section, SectionText, SelectOptions, State, Status,
-    StatusItem, StoreAction, Tag, Transport,
+    Error, Event, FetchAttribute, IDLE_RENEW_AFTER, Limits, ListReturn, ListSelect, MailboxName,
+    MessageData, Namespace, Namespaces, Partial, Qresync, Reply, SearchKey, Section, SectionText,
+    SelectOptions, SpecialUse, State, Status, StatusItem, StoreAction, Tag, Transport,
 };
 use mxkit_core::base64;
 
@@ -2023,4 +2023,288 @@ fn vanished_is_believed_only_as_the_grammar_has_it() {
             "{bad:?}"
         );
     }
+}
+
+#[test]
+fn id_sends_and_reads_field_lists_within_the_limits() {
+    let mut c = authenticated("IMAP4rev2");
+    assert!(matches!(c.id(&[]), Err(ClientError::State(_))));
+    assert_eq!(sent(&mut c), "");
+
+    // RFC 2971 section 3.1: valid in any state, strings only, NIL for a value or for the whole list.
+    let mut c = tls("IMAP4rev1 ID");
+    c.id(&[
+        ("name", Some("sodr")),
+        ("version", Some("19.34")),
+        ("os", None),
+    ])
+    .unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A1 ID (\"name\" \"sodr\" \"version\" \"19.34\" \"os\" NIL)\r\n"
+    );
+    assert!(matches!(c.id(&[]), Err(ClientError::State(_))));
+    // Before authentication the answer to our own ID is still taken.
+    let events = feed(
+        &mut c,
+        "* ID (\"name\" \"Cyrus\" \"support-url\" NIL \"os\" {5}\r\nsunos)\r\nA1 OK done\r\n",
+    );
+    assert_eq!(
+        reply_of(&events),
+        &Reply::Id(vec![
+            (b"name".to_vec(), Some(b"Cyrus".to_vec())),
+            (b"support-url".to_vec(), None),
+            (b"os".to_vec(), Some(b"sunos".to_vec())),
+        ])
+    );
+    // Unasked, before authentication, it is not.
+    assert_eq!(feed(&mut c, "* ID NIL\r\n"), []);
+    c.id(&[]).unwrap();
+    assert_eq!(sent(&mut c), "A2 ID NIL\r\n");
+    let events = feed(&mut c, "* ID NIL\r\nA2 OK done\r\n");
+    assert_eq!(reply_of(&events), &Reply::Id(Vec::new()));
+
+    // The limits of section 3.3 on what is written.
+    let names: Vec<String> = (0..31).map(|i| format!("f{i}")).collect();
+    let many: Vec<_> = names.iter().map(|n| (n.as_str(), None)).collect();
+    let long_name = "n".repeat(31);
+    let long_value = "v".repeat(1025);
+    for bad in [
+        &many[..],
+        &[(long_name.as_str(), None)],
+        &[("name", Some(long_value.as_str()))],
+        &[("name", None), ("NAME", None)],
+        &[("name", Some("a\r\nA9 DELETE x"))],
+    ] {
+        assert!(matches!(c.id(bad), Err(ClientError::Command(_))), "{bad:?}");
+    }
+    assert_eq!(sent(&mut c), "");
+    let value = "v".repeat(1024);
+    let mut most: Vec<_> = many[..29].to_vec();
+    most.push((&long_name[..30], Some(&value)));
+    c.id(&most).unwrap();
+    assert!(sent(&mut c).contains(&value));
+    feed(&mut c, "A3 OK done\r\n");
+
+    // And on what is read: a list that breaks them is not believed, and the session goes on.
+    let pairs = |n: usize| {
+        (0..n)
+            .map(|i| format!("\"f{i}\" NIL"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut c = authenticated("IMAP4rev1 ID");
+    for list in [
+        format!("({})", pairs(31)),
+        format!("(\"{long_name}\" NIL)"),
+        format!("(\"name\" \"{long_value}\")"),
+        "(\"name\" NIL \"Name\" NIL)".into(),
+        "(\"name\")".into(),
+        "(name \"x\")".into(),
+        "(\"name\" x)".into(),
+        "(\"name\" (\"x\"))".into(),
+        "NIL NIL".into(),
+    ] {
+        c.id(&[]).unwrap();
+        sent(&mut c);
+        let tag = c.noop().unwrap();
+        sent(&mut c);
+        let events = feed(&mut c, &format!("* ID {list}\r\n"));
+        assert!(
+            matches!(data_of(&events)[0], Data::Other { name, .. } if name == "ID"),
+            "{list}: {events:?}"
+        );
+        let id = Tag::to_string(&tag);
+        let before = format!("A{}", id[1..].parse::<u32>().unwrap() - 1);
+        let events = feed(&mut c, &format!("{before} OK done\r\n{id} OK done\r\n"));
+        assert!(matches!(
+            &events[0],
+            Event::Completed {
+                reply: Reply::None,
+                ..
+            }
+        ));
+    }
+}
+
+#[test]
+fn extended_list_options_are_written_only_when_advertised() {
+    let patterns = |names: &'static [&'static str]| -> Vec<MailboxName<'static>> {
+        names.iter().map(|&n| n.into()).collect()
+    };
+    let both = patterns(&["INBOX", "Sent*"]);
+    let all = patterns(&["*"]);
+
+    let mut c = authenticated("IMAP4rev1");
+    for r in [
+        c.list_extended("", &all, &[ListSelect::Subscribed], &[]),
+        c.list_extended("", &all, &[], &[ListReturn::Children]),
+        c.list_extended("", &both, &[], &[]),
+    ] {
+        assert!(matches!(r, Err(ClientError::State(_))), "{r:?}");
+    }
+    assert_eq!(sent(&mut c), "");
+    // Without options it is the LIST every server has.
+    c.list_extended("", &all, &[], &[]).unwrap();
+    assert_eq!(sent(&mut c), "A1 LIST \"\" \"*\"\r\n");
+    feed(&mut c, "A1 OK done\r\n");
+
+    // IMAP4rev2 has the options, not several patterns, and not SPECIAL-USE.
+    let mut c = authenticated("IMAP4rev2");
+    assert!(c.list_extended("", &both, &[], &[]).is_err());
+    assert!(
+        c.list_extended("", &all, &[ListSelect::SpecialUse], &[])
+            .is_err()
+    );
+    assert!(
+        c.list_extended("", &all, &[], &[ListReturn::SpecialUse])
+            .is_err()
+    );
+    assert_eq!(sent(&mut c), "");
+    c.list_extended("", &all, &[ListSelect::Remote], &[])
+        .unwrap();
+    assert_eq!(sent(&mut c), "A1 LIST (REMOTE) \"\" \"*\"\r\n");
+
+    let mut c = authenticated("IMAP4rev1 LIST-EXTENDED SPECIAL-USE");
+    for (select, pats) in [
+        (&[ListSelect::RecursiveMatch][..], &all),
+        (&[ListSelect::Remote, ListSelect::RecursiveMatch][..], &all),
+        (&[][..], &Vec::new()),
+    ] {
+        assert!(matches!(
+            c.list_extended("", pats, select, &[]),
+            Err(ClientError::Command(CommandError::BadToken))
+        ));
+    }
+    let injected: Vec<MailboxName> = vec!["a".into(), "b)\r\nA9 DELETE x".into()];
+    assert!(c.list_extended("", &injected, &[], &[]).is_err());
+    assert_eq!(sent(&mut c), "");
+    c.list_extended(
+        "",
+        &both,
+        &[
+            ListSelect::Subscribed,
+            ListSelect::RecursiveMatch,
+            ListSelect::Subscribed,
+        ],
+        &[ListReturn::Children, ListReturn::SpecialUse],
+    )
+    .unwrap();
+    assert_eq!(
+        sent(&mut c),
+        "A1 LIST (SUBSCRIBED RECURSIVEMATCH) \"\" (INBOX \"Sent*\") RETURN (CHILDREN SPECIAL-USE)\r\n"
+    );
+    let events = feed(
+        &mut c,
+        "* LIST (\\Subscribed) \"/\" foo2 ((\"CHILDINFO\" (\"SUBSCRIBED\")))\r\nA1 OK done\r\n",
+    );
+    let Reply::List(found) = reply_of(&events) else {
+        panic!("{events:?}");
+    };
+    assert!(found[0].extended.is_some());
+}
+
+#[test]
+fn special_use_attributes_are_recognised_on_list() {
+    let mut c = authenticated("IMAP4rev1");
+    c.list("", "*").unwrap();
+    // No capability is needed for them to arrive on a plain LIST (RFC 6154 section 2).
+    let events = feed(
+        &mut c,
+        "* LIST (\\Marked \\HasNoChildren) \"/\" Inbox\r\n\
+         * LIST (\\HasNoChildren \\Drafts) \"/\" Drafts\r\n\
+         * LIST (\\all \\ARCHIVE \\Flagged) \"/\" Everything\r\n\
+         * LIST (\\Junk \\Sent \\Trash \\Sentinel) \"/\" Bin\r\n\
+         A1 OK done\r\n",
+    );
+    let Reply::List(found) = reply_of(&events) else {
+        panic!("{events:?}");
+    };
+    let uses: Vec<Vec<SpecialUse>> = found.iter().map(|m| m.special_uses().collect()).collect();
+    assert_eq!(
+        uses,
+        [
+            vec![],
+            vec![SpecialUse::Drafts],
+            vec![SpecialUse::All, SpecialUse::Archive, SpecialUse::Flagged],
+            vec![SpecialUse::Junk, SpecialUse::Sent, SpecialUse::Trash],
+        ]
+    );
+}
+
+#[test]
+fn after_compress_the_driver_compresses_and_no_command_crosses() {
+    let mut c = authenticated("IMAP4rev1");
+    assert!(matches!(c.compress(), Err(ClientError::State(_))));
+    assert_eq!(sent(&mut c), "");
+
+    let mut c = authenticated("IMAP4rev1 COMPRESS=DEFLATE IDLE");
+    assert!(matches!(
+        c.compression_started(),
+        Err(ClientError::State(_))
+    ));
+    c.compress().unwrap();
+    assert_eq!(sent(&mut c), "A1 COMPRESS DEFLATE\r\n");
+    // RFC 4978 section 3: nothing until the result is known.
+    assert!(matches!(c.noop(), Err(ClientError::State(_))));
+    assert_eq!(sent(&mut c), "");
+    // Refused: nothing changes.
+    let events = feed(
+        &mut c,
+        "A1 NO [COMPRESSIONACTIVE] DEFLATE active via TLS\r\n",
+    );
+    assert_eq!(completed(&events), (CommandKind::Compress, Status::No));
+    c.noop().unwrap();
+    assert!(matches!(c.compress(), Err(ClientError::State(_))));
+    assert_eq!(sent(&mut c), "A2 NOOP\r\n");
+    feed(&mut c, "A2 OK done\r\n");
+
+    c.compress().unwrap();
+    sent(&mut c);
+    // Whatever follows the reply is compressed already, and is handed back unread.
+    c.receive(b"A3 OK DEFLATE active\r\n\x2b\x00\r\n\xff")
+        .unwrap();
+    assert_eq!(
+        c.poll(),
+        Ok(Some(Event::Compress {
+            received: b"\x2b\x00\r\n\xff".to_vec()
+        }))
+    );
+    assert_eq!(c.poll(), Ok(None));
+    // Until the driver has switched, nothing goes either way.
+    for r in [c.noop(), c.idle(), c.logout(), c.compress()] {
+        assert!(matches!(r, Err(ClientError::State(_))), "{r:?}");
+    }
+    assert!(matches!(
+        c.receive(b"* 1 EXISTS\r\n"),
+        Err(ClientError::State(_))
+    ));
+    assert_eq!(sent(&mut c), "");
+    c.compression_started().unwrap();
+    assert!(c.compression_started().is_err());
+    c.noop().unwrap();
+    assert_eq!(sent(&mut c), "A4 NOOP\r\n");
+    let events = feed(&mut c, "A4 OK done\r\n");
+    assert_eq!(completed(&events), (CommandKind::Noop, Status::Ok));
+    assert!(matches!(c.compress(), Err(ClientError::State(_))));
+
+    // TLS goes under the compression, so it cannot be added afterwards.
+    let mut c = client(
+        Transport::Cleartext,
+        "* OK [CAPABILITY IMAP4rev1 STARTTLS COMPRESS=DEFLATE] x\r\n",
+    );
+    c.compress().unwrap();
+    sent(&mut c);
+    feed(&mut c, "A1 OK on\r\n");
+    c.compression_started().unwrap();
+    assert!(matches!(c.starttls(), Err(ClientError::State(_))));
+    assert_eq!(sent(&mut c), "");
+
+    // An answer to a command that has not left yet is not obeyed.
+    let mut c = authenticated("IMAP4rev1 COMPRESS=DEFLATE");
+    c.compress().unwrap();
+    assert!(matches!(
+        fails(&mut c, "A1 OK early\r\n"),
+        ClientError::Protocol(_)
+    ));
 }

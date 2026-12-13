@@ -70,6 +70,7 @@ const PIECES: &[&str] = &[
     "MODSEQ ",
     "HIGHESTMODSEQ ",
     "MODIFIED ",
+    "ID ",
     "\0",
     "\u{e9}",
     "x",

@@ -8,7 +8,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 |---|---|---|---|
 | M1 | Wire grammar and client session | 50 | 0 |
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
-| M3 | Extensions | 6 | 4 |
+| M3 | Extensions | 10 | 0 |
 | M4 | Server side | 0 | 4 |
 
 ## Order across the mail family
@@ -108,10 +108,10 @@ What servers commonly advertise beyond the base protocol.
 | [ok] | `imap.ext.move`: MOVE is sent when advertised, with its untagged COPYUID and EXPUNGE responses. | RFC 6851 §3 | `crates/imapkit/tests/client.rs::move_is_sent_when_advertised_and_its_responses_are_reported` |
 | [ok] | `imap.ext.condstore`: CONDSTORE reports HIGHESTMODSEQ and MODSEQ and writes UNCHANGEDSINCE and CHANGEDSINCE. | RFC 7162 §3.1 | `crates/imapkit/tests/client.rs::condstore_reports_mod_sequences_and_writes_its_modifiers` |
 | [ok] | `imap.ext.qresync`: QRESYNC resynchronizes with VANISHED after ENABLE. | RFC 7162 §3.2 | `crates/imapkit/tests/client.rs::qresync_resynchronizes_with_vanished_after_enable` |
-| [open] | `imap.ext.id`: ID sends and reads field lists within the limits of the RFC. | RFC 2971 §3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_id` |
-| [open] | `imap.ext.list-extended`: Extended LIST selection and return options are written only when advertised. | RFC 5258 §3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_list_extended` |
-| [open] | `imap.ext.special-use`: Special-use attributes are recognised on LIST. | RFC 6154 §2 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_special_use` |
-| [open] | `imap.ext.compress`: After COMPRESS succeeds the driver is told to compress, and no command crosses the switch. | RFC 4978 §3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_ext_compress` |
+| [ok] | `imap.ext.id`: ID sends and reads field lists within the limits of the RFC. | RFC 2971 §3 | `crates/imapkit/tests/client.rs::id_sends_and_reads_field_lists_within_the_limits` |
+| [ok] | `imap.ext.list-extended`: Extended LIST selection and return options are written only when advertised. | RFC 5258 §3 | `crates/imapkit/tests/client.rs::extended_list_options_are_written_only_when_advertised` |
+| [ok] | `imap.ext.special-use`: Special-use attributes are recognised on LIST. | RFC 6154 §2 | `crates/imapkit/tests/client.rs::special_use_attributes_are_recognised_on_list` |
+| [ok] | `imap.ext.compress`: After COMPRESS succeeds the driver is told to compress, and no command crosses the switch. | RFC 4978 §3 | `crates/imapkit/tests/client.rs::after_compress_the_driver_compresses_and_no_command_crosses` |
 
 ## M4: Server side
 

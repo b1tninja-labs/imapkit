@@ -1,30 +1,6 @@
 //! One ignored stub for every open row of `ROADMAP.md`.
 
 #[test]
-#[ignore = "imap.ext.id"]
-fn imap_ext_id() {
-    unimplemented!();
-}
-
-#[test]
-#[ignore = "imap.ext.list-extended"]
-fn imap_ext_list_extended() {
-    unimplemented!();
-}
-
-#[test]
-#[ignore = "imap.ext.special-use"]
-fn imap_ext_special_use() {
-    unimplemented!();
-}
-
-#[test]
-#[ignore = "imap.ext.compress"]
-fn imap_ext_compress() {
-    unimplemented!();
-}
-
-#[test]
 #[ignore = "imap.server.write"]
 fn imap_server_write() {
     unimplemented!();

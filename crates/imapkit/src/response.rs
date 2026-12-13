@@ -176,6 +176,57 @@ pub struct Namespaces {
     pub shared: Vec<Namespace>,
 }
 
+/// One field of an `ID` response (RFC 2971): its name and its value, which may be `NIL`.
+pub type IdField = (Vec<u8>, Option<Vec<u8>>);
+
+/// The most fields of an `ID` list, and the longest field name and value (RFC 2971 section 3.3).
+pub(crate) const ID_FIELDS: usize = 30;
+pub(crate) const ID_NAME: usize = 30;
+pub(crate) const ID_VALUE: usize = 1024;
+
+/// A special use of a mailbox, named by a `LIST` attribute (RFC 6154 section 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpecialUse {
+    /// `\All`: all messages.
+    All,
+    /// `\Archive`.
+    Archive,
+    /// `\Drafts`.
+    Drafts,
+    /// `\Flagged`: the messages marked as important.
+    Flagged,
+    /// `\Junk`.
+    Junk,
+    /// `\Sent`.
+    Sent,
+    /// `\Trash`.
+    Trash,
+}
+
+impl SpecialUse {
+    fn parse(attribute: &str) -> Option<Self> {
+        [
+            ("\\All", Self::All),
+            ("\\Archive", Self::Archive),
+            ("\\Drafts", Self::Drafts),
+            ("\\Flagged", Self::Flagged),
+            ("\\Junk", Self::Junk),
+            ("\\Sent", Self::Sent),
+            ("\\Trash", Self::Trash),
+        ]
+        .into_iter()
+        .find(|(name, _)| attribute.eq_ignore_ascii_case(name))
+        .map(|(_, special)| special)
+    }
+}
+
+impl MailboxList {
+    /// The special uses among the attributes. A server may give them on any `LIST` (RFC 6154 section 2).
+    pub fn special_uses(&self) -> impl Iterator<Item = SpecialUse> + '_ {
+        self.attributes.iter().filter_map(|a| SpecialUse::parse(a))
+    }
+}
+
 /// An `ESEARCH` response (RFC 9051 section 7.3.4).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Esearch {
@@ -232,6 +283,9 @@ pub enum Data {
     Esearch(Esearch),
     /// `NAMESPACE`.
     Namespace(Namespaces),
+    /// `ID` (RFC 2971): the fields, empty for `NIL`. A list that breaks the limits of the RFC is left as
+    /// [`Other`](Self::Other).
+    Id(Vec<IdField>),
     /// `STATUS`.
     MailboxStatus(MailboxStatus),
     /// The number of messages in the mailbox.
@@ -503,6 +557,7 @@ fn data(c: &mut Cursor<'_>) -> Result<Data, Error> {
         "ESEARCH" => Data::Esearch(esearch(c)?),
         "NAMESPACE" => Data::Namespace(namespaces(c)?),
         "VANISHED" => vanished(c)?,
+        "ID" => id(c)?,
         "STATUS" => Data::MailboxStatus(mailbox_status(c)?),
         _ => Data::Other {
             values: c.rest()?,
@@ -543,6 +598,48 @@ fn vanished(c: &mut Cursor<'_>) -> Result<Data, Error> {
         earlier,
         uids: uid_set(&set)?,
     })
+}
+
+/// Nothing may depend on what an `ID` response says (RFC 2971 section 3), so one that does not fit its grammar
+/// and limits is kept as a tree and not refused.
+fn id(c: &mut Cursor<'_>) -> Result<Data, Error> {
+    let values = c.rest()?;
+    let fields = match values.as_slice() {
+        [v] if v.is_nil() => Some(Vec::new()),
+        [Value::List(list)] => id_fields(list),
+        _ => None,
+    };
+    Ok(fields.map_or_else(
+        || Data::Other {
+            name: "ID".into(),
+            values,
+        },
+        Data::Id,
+    ))
+}
+
+fn id_fields(list: &[Value]) -> Option<Vec<IdField>> {
+    if list.len() % 2 != 0 || list.len() > 2 * ID_FIELDS {
+        return None;
+    }
+    let mut fields: Vec<IdField> = Vec::new();
+    for pair in list.chunks_exact(2) {
+        let [name, value] = pair else {
+            return None;
+        };
+        let name = match name {
+            Value::Quoted(s) | Value::Literal { data: s, .. } if s.len() <= ID_NAME => s,
+            _ => return None,
+        };
+        let value = value.as_nstring()?;
+        if value.is_some_and(|v| v.len() > ID_VALUE)
+            || fields.iter().any(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            return None;
+        }
+        fields.push((name.clone(), value.map(<[u8]>::to_vec)));
+    }
+    Some(fields)
 }
 
 /// A quoted hierarchy delimiter or `NIL`.

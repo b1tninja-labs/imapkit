@@ -209,6 +209,11 @@ impl Framer {
         }
     }
 
+    /// Hand back the octets that have not been consumed: what follows the response that turned compression on.
+    pub(crate) fn take_buffered(&mut self) -> Vec<u8> {
+        self.buf.take(self.buf.len())
+    }
+
     /// How many received octets have not been consumed. See RFC 9051 section 6.2.1: after STARTTLS is
     /// accepted this must be zero.
     #[must_use]

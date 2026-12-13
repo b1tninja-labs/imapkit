@@ -6,6 +6,7 @@ use alloc::vec::Vec;
 use super::{Client, ClientError, CommandKind, Mailbox, State, Tag, Turn, Upload};
 use crate::command::{Command, CommandError, NonSync};
 use crate::fetch::FetchAttribute;
+use crate::response::{ID_FIELDS, ID_NAME, ID_VALUE};
 use crate::search::{DateTime, Needs, SearchKey};
 use crate::utf7::{NameError, decode_mailbox_name, encode_mailbox_name};
 
@@ -74,6 +75,61 @@ pub enum StatusItem {
     Recent,
     /// `HIGHESTMODSEQ`, of `CONDSTORE`.
     HighestModSeq,
+}
+
+/// A selection option of an extended `LIST`: which names are wanted (RFC 5258 section 3.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListSelect {
+    /// `SUBSCRIBED`: subscribed names, whether the mailboxes exist or not.
+    Subscribed,
+    /// `REMOTE`: remote mailboxes too.
+    Remote,
+    /// `RECURSIVEMATCH`: parents of matches too. It needs [`Subscribed`](Self::Subscribed).
+    RecursiveMatch,
+    /// `SPECIAL-USE`: only mailboxes with a special use (RFC 6154 section 2).
+    SpecialUse,
+}
+
+/// A return option of an extended `LIST`: what is wanted about each name (RFC 5258 section 3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListReturn {
+    /// `SUBSCRIBED`: mark the subscribed ones.
+    Subscribed,
+    /// `CHILDREN`: say which have children.
+    Children,
+    /// `SPECIAL-USE`: give the special-use attributes (RFC 6154 section 2).
+    SpecialUse,
+}
+
+impl ListSelect {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Subscribed => "SUBSCRIBED",
+            Self::Remote => "REMOTE",
+            Self::RecursiveMatch => "RECURSIVEMATCH",
+            Self::SpecialUse => "SPECIAL-USE",
+        }
+    }
+}
+
+impl ListReturn {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Subscribed => "SUBSCRIBED",
+            Self::Children => "CHILDREN",
+            Self::SpecialUse => "SPECIAL-USE",
+        }
+    }
+}
+
+/// Add a parenthesized list of options, each once (RFC 5258 section 3).
+fn options(command: Command, names: &[&str]) -> Result<Command, CommandError> {
+    names
+        .iter()
+        .enumerate()
+        .filter(|&(i, name)| !names.iter().take(i).any(|n| n == name))
+        .try_fold(command.open(), |c, (_, name)| c.atom(name))
+        .map(Command::close)
 }
 
 /// The parameters of a `SELECT` or `EXAMINE` (RFC 7162).
@@ -572,6 +628,113 @@ impl Client {
             .astring(&self.wire_name(reference.into())?)?
             .astring(&self.wire_name(pattern.into())?)?;
         self.send(CommandKind::List, &command, None)
+    }
+
+    /// Send an extended `LIST` (RFC 5258): several patterns, selection options and return options. The answer
+    /// is the completion's [`Reply::List`], each entry's extended data unread in [`MailboxList::extended`].
+    /// With one pattern and no option this is [`list`](Self::list).
+    ///
+    /// Options need `LIST-EXTENDED` or `IMAP4rev2`; several patterns need `LIST-EXTENDED`; the `SPECIAL-USE`
+    /// options need `SPECIAL-USE` as well.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] for something the server does not advertise, or when a command cannot be sent
+    /// now; [`ClientError::Command`] for no pattern, `RECURSIVEMATCH` without `SUBSCRIBED`, or a bad name.
+    ///
+    /// [`Reply::List`]: crate::Reply::List
+    /// [`MailboxList::extended`]: crate::MailboxList::extended
+    pub fn list_extended<'a>(
+        &mut self,
+        reference: impl Into<MailboxName<'a>>,
+        patterns: &[MailboxName<'_>],
+        select: &[ListSelect],
+        returns: &[ListReturn],
+    ) -> Result<Tag, ClientError> {
+        self.in_authenticated(CommandKind::List)?;
+        let base = select.contains(&ListSelect::Subscribed);
+        if patterns.is_empty() || (select.contains(&ListSelect::RecursiveMatch) && !base) {
+            return Err(CommandError::BadToken.into());
+        }
+        let special =
+            select.contains(&ListSelect::SpecialUse) || returns.contains(&ListReturn::SpecialUse);
+        let extended = !select.is_empty() || !returns.is_empty();
+        if extended && !self.offers("LIST-EXTENDED") {
+            return Err(ClientError::State("LIST-EXTENDED is not advertised"));
+        }
+        // IMAP4rev2 took the options but only one pattern (RFC 9051 section 9, `patterns`).
+        if patterns.len() > 1 && !self.has_capability("LIST-EXTENDED") {
+            return Err(ClientError::State("LIST-EXTENDED is not advertised"));
+        }
+        if special && !self.has_capability("SPECIAL-USE") {
+            return Err(ClientError::State("SPECIAL-USE is not advertised"));
+        }
+        let mut command = Command::new("LIST")?;
+        if !select.is_empty() {
+            let names: Vec<_> = select.iter().map(|s| s.name()).collect();
+            command = options(command, &names)?;
+        }
+        command = command.astring(&self.wire_name(reference.into())?)?;
+        if patterns.len() > 1 {
+            command = command.open();
+        }
+        for &pattern in patterns {
+            command = command.astring(&self.wire_name(pattern)?)?;
+        }
+        if patterns.len() > 1 {
+            command = command.close();
+        }
+        if !returns.is_empty() {
+            let names: Vec<_> = returns.iter().map(|r| r.name()).collect();
+            command = options(command.atom("RETURN")?, &names)?;
+        }
+        self.send(CommandKind::List, &command, None)
+    }
+
+    /// Send `ID` (RFC 2971) with fields that name this client, or `NIL` for none. The server's own are the
+    /// completion's [`Reply::Id`]. Nothing may be decided by either (section 3).
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::State`] when the server does not advertise `ID` or a command cannot be sent now;
+    /// [`ClientError::Command`] for more than 30 fields, a name over 30 octets, a value over 1024, a name given
+    /// twice, or CR, LF or NUL.
+    ///
+    /// [`Reply::Id`]: crate::Reply::Id
+    pub fn id(&mut self, fields: &[(&str, Option<&str>)]) -> Result<Tag, ClientError> {
+        self.admit(CommandKind::Id, false)?;
+        if !self.has_capability("ID") {
+            return Err(ClientError::State("ID is not advertised"));
+        }
+        let repeated = |(i, &(name, _)): (usize, &(&str, _))| {
+            fields
+                .iter()
+                .take(i)
+                .any(|(n, _)| n.eq_ignore_ascii_case(name))
+        };
+        if fields.len() > ID_FIELDS
+            || fields.iter().any(|(name, value)| {
+                name.len() > ID_NAME || value.is_some_and(|v| v.len() > ID_VALUE)
+            })
+            || fields.iter().enumerate().any(repeated)
+        {
+            return Err(CommandError::BadToken.into());
+        }
+        let mut command = Command::new("ID")?;
+        if fields.is_empty() {
+            command = command.atom("NIL")?;
+        } else {
+            command = command.open();
+            for (name, value) in fields {
+                command = command.string(name.as_bytes())?;
+                command = match value {
+                    Some(value) => command.string(value.as_bytes())?,
+                    None => command.atom("NIL")?,
+                };
+            }
+            command = command.close();
+        }
+        self.send(CommandKind::Id, &command, None)
     }
 
     /// Send `STATUS`. The answer is the completion's [`Reply::Status`].

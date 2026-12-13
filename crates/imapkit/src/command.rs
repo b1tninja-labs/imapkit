@@ -63,6 +63,8 @@ enum Part {
     Token(Vec<u8>),
     /// An `astring`: atom, quoted or literal.
     String(Vec<u8>),
+    /// A `string`: quoted or literal, never an atom.
+    Text(Vec<u8>),
     Literal(Vec<u8>),
     Open,
     Close,
@@ -169,6 +171,18 @@ impl Command {
         Ok(self.with(Part::String(value.to_vec())))
     }
 
+    /// Add a `string` value, where the grammar has no atom form: quoted or a literal.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::ForbiddenOctet`] for CR, LF or NUL.
+    pub fn string(self, value: &[u8]) -> Result<Self, CommandError> {
+        if value.iter().any(|&b| matches!(b, b'\r' | b'\n' | 0)) {
+            return Err(CommandError::ForbiddenOctet);
+        }
+        Ok(self.with(Part::Text(value.to_vec())))
+    }
+
     /// Add message content as a literal. CR and LF are content here: the octet count protects them.
     ///
     /// # Errors
@@ -230,7 +244,8 @@ impl Command {
                     out.push(b'(');
                     space = false;
                 }
-                Part::String(s) => string(&mut chunks, &mut out, s, encoding),
+                Part::String(s) => string(&mut chunks, &mut out, s, encoding, true),
+                Part::Text(s) => string(&mut chunks, &mut out, s, encoding, false),
                 Part::Literal(data) => literal(&mut chunks, &mut out, data, encoding.non_sync),
                 Part::Close => {}
             }
@@ -244,10 +259,11 @@ impl Command {
     }
 }
 
-/// Write an `astring` in the shortest form that carries it.
-fn string(chunks: &mut Vec<Vec<u8>>, out: &mut Vec<u8>, s: &[u8], encoding: Encoding) {
+/// Write an `astring`, or without `atoms` a `string`, in the shortest form that carries it.
+fn string(chunks: &mut Vec<Vec<u8>>, out: &mut Vec<u8>, s: &[u8], encoding: Encoding, atoms: bool) {
     let short = s.len() <= QUOTED_MAX;
-    let atom = !s.is_empty()
+    let atom = atoms
+        && !s.is_empty()
         && !s.eq_ignore_ascii_case(b"NIL")
         && s.iter().all(|&b| is_atom_char(b) || b == b']');
     let quotable = s.is_ascii() || (encoding.utf8_quoted && core::str::from_utf8(s).is_ok());

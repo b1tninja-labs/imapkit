@@ -266,9 +266,9 @@ fn envelope_and_bodystructure_lists_may_abut() {
 #[test]
 fn unknown_data_is_kept_and_continuations_are_read() {
     assert_eq!(
-        data("* id NIL"),
+        data("* xExt NIL"),
         Data::Other {
-            name: "ID".into(),
+            name: "XEXT".into(),
             values: vec![Value::Atom(b"NIL".to_vec())]
         }
     );
