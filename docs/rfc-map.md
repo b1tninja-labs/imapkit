@@ -20,32 +20,37 @@ client handles both (RFC 9051 appendices A and E):
 | RFC | Title | Status | Obsoletes / updated by | Errata checked (which matter) | What we take from it | Milestone |
 |---|---|---|---|---|---|---|
 | 9051 | IMAP4rev2 | Proposed Standard | obsoletes 3501 | 3 verified: 7323 (the `BADCHARSET` list is parenthesized; applied), 8030 and 8863 (editorial). Unverified: 7343 (reported: missing SP after a code; accepted anyway), 9240 (held: `BODY[]<origin>` offset is number64; the tree keeps it as part of the name), 7246, 7518, 8001, 6826 | the protocol | M1 to M4 |
-| 3501 | IMAP4rev1 | Proposed Standard, **obsolete** | obsoleted by 9051; updated by 4466, 4469, 4551, 5032, 5182, 5738, 6186, 6858, 7817, 8314, 8437, 8474, 8996 | 2 verified: 3032 (`[UNSEEN]` is absent when nothing is unseen), 261 | what a rev1 server still sends; modified UTF-7 | M1, M2 |
+| 3501 | IMAP4rev1 | Proposed Standard, **obsolete** | obsoleted by 9051; updated by 4466, 4469, 4551, 5032, 5182, 5738, 6186, 6858, 7817, 8314, 8437, 8474, 8996 | 2 verified: 3032 (`[UNSEEN]` is absent when nothing is unseen), 261 | what a rev1 server still sends; modified UTF-7 (section 5.1.3), `STATUS` items (6.3.10), `\Recent` (2.3.2) | M1, M2 |
 | 7888 | Non-synchronizing literals | Proposed Standard | obsoletes 2088 | none | `LITERAL+`, `LITERAL-`, the 4096-octet bound | M1 |
 | 4466 | Collected ABNF extensions | Proposed Standard | updated by 6237, 7377 | none; text not read | the shape of extended commands | M3 |
 | 4959 | SASL initial response | Proposed Standard | - | 1 verified (4052, editorial) | `AUTHENTICATE` with and without `SASL-IR` | M1 |
-| 4422 | SASL | Proposed Standard | obsoletes 2222 | none; text not read here | mechanisms live in `mxkit-sasl` | M2 |
+| 4422 | SASL | Proposed Standard | obsoletes 2222 | none | sections 3, 3.1, 3.6, 3.7 and appendix A: names, success data, security layers; the mechanisms live in `mxkit-sasl` | M2 |
 | 8314 | Cleartext considered obsolete | Proposed Standard | updated by 8997 | 0 verified, 1 on file | implicit TLS on the imaps port; section 3.2 read | M1 |
 | 7817 | TLS server identity for email | Proposed Standard | - | none; text not read | the I/O driver's certificate check | driver |
 | 5530 | Response codes | Proposed Standard | - | 1 verified (6675, registry only) | codes, already listed in RFC 9051 section 7.1 | M1 |
 | 2971 | ID | Proposed Standard | - | none | `imap.ext.id` | M3 |
 | 2177 | IDLE | Proposed Standard | - | none; text not read | rev1 servers; rev2 text read in 9051 section 6.3.13 | M3 |
 | 2342 | NAMESPACE | Proposed Standard | updated by 4466 | 1 verified (8033, editorial) | `imap.ext.namespace` | M3 |
-| 4315 | UIDPLUS | Proposed Standard | obsoletes 2359 | none | `APPENDUID`, `COPYUID`, `UID EXPUNGE` | M2, M3 |
+| 4315 | UIDPLUS | Proposed Standard | obsoletes 2359 | none | `APPENDUID`, `COPYUID`, `UID EXPUNGE`; read from 9051 | M2, M3 |
 | 6851 | MOVE | Proposed Standard | - | none | `imap.ext.move` | M3 |
 | 7162 | CONDSTORE and QRESYNC | Proposed Standard | obsoletes 4551, 5162; updates 2683 | 1 verified (5055: a response code is followed by text in rev1 grammar; accepted either way) | mod-sequences; section 4 on command line length | M1 (line length), M3 |
-| 5161 | ENABLE | Proposed Standard | - | none | rev1 servers' `ENABLE` | M2 |
+| 5161 | ENABLE | Proposed Standard | - | none | rev1 servers' `ENABLE`; section 3 read | M2 |
 | 5258 | LIST extensions | Proposed Standard | - | none | `imap.ext.list-extended` | M3 |
 | 5819 | LIST returning STATUS | Proposed Standard | - | 2 verified (examples only) | text not read | M3 |
 | 6154 | Special-use mailboxes | Proposed Standard | - | 0 verified, 5 on file | `imap.ext.special-use` | M3 |
 | 4978 | COMPRESS | Proposed Standard | - | 1 verified (1803, a tag in an example) | `imap.ext.compress`; DEFLATE comes from a sibling crate or the driver | M3 |
 | 4731 | SEARCH return options | Proposed Standard | updated by 9394 | none; text not read | `ESEARCH`, read from 9051 section 7.3.4 | M1 |
-| 5182 | Referencing the last SEARCH | Proposed Standard | - | none; text not read | `$` in a sequence set | M2 |
-| 3691 | UNSELECT | Proposed Standard | - | none; text not read | rev1 servers | M2 |
-| 3516 | BINARY | Proposed Standard | updated by 4466 | 1 verified (3978, editorial); text not read | `literal8`, read from 9051 section 9 | M1, M2 |
+| 5182 | Referencing the last SEARCH | Proposed Standard | - | none; only the capability name read | `$` in a sequence set, capability `SEARCHRES` | M2 |
+| 3691 | UNSELECT | Proposed Standard | - | none; sections 1 and 2 read | rev1 servers | M2 |
+| 3516 | BINARY | Proposed Standard | updated by 4466 | 1 verified (3978, editorial); section 4.1 read | the `BINARY` capability; `literal8`, read from 9051 section 9 | M1, M2 |
 | 9755 | UTF-8 support for rev1 | Proposed Standard | obsoletes 6855 | 1 verified (8697, not relevant); text not read | `UTF8=ACCEPT` on rev1 servers | later |
 | 2152 | UTF-7 | Informational | obsoletes 1642 | 2 verified (editorial and a table); text not read | the base of modified UTF-7, which is specified in 9051 appendix A.1 | M2 |
 | 2683 | Implementation recommendations | Informational | updated by 7162 | 1 verified; text not read | - | - |
+
+Also read, for `STATUS=SIZE`: RFC 8438 (the capability name). For the mechanisms `AUTHENTICATE` allows, each
+being one without a security layer: RFC 4422 appendix A (`EXTERNAL`), RFC 4616 section 1 (`PLAIN`), RFC 4505
+section 1 (`ANONYMOUS`), RFC 2195 section 2 (`CRAM-MD5`), RFC 5802 section 5.2 (`SCRAM`), RFC 7628 section 3
+(`OAUTHBEARER`).
 
 ## Deliberately out of scope
 
@@ -60,10 +65,8 @@ client handles both (RFC 9051 appendices A and E):
 | 3502 | MULTIAPPEND | An optimisation of `APPEND`; after M2 if wanted. |
 | 4469 | CATENATE | No consumer. |
 | 7889 | APPENDLIMIT | Look at it with `APPEND`. |
-| 8438 | `STATUS=SIZE` | Part of rev2; comes with `STATUS`. |
 | 8474 | Object identifiers | Recommended by 9051 appendix F; revisit with client caching. |
 | 9394 | PARTIAL | Paging; revisit with large mailboxes. |
 | 6186 | SRV records for email | Service discovery belongs to the I/O layer. |
-| 7628 | OAuth SASL mechanisms | A mechanism, so `mxkit-sasl`'s. |
 
 Their status was checked with `rfc_info`; none of their text was read.

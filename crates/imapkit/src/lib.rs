@@ -4,6 +4,9 @@
 //! The caller moves octets. [`Framer`] cuts them into whole commands or responses, literals included;
 //! [`Response`] and [`CommandLine`] parse one of them; [`Command`] writes one; [`Client`] ties these together
 //! as the client end of a session.
+//!
+//! [`Client`] pipelines commands and names each with a [`Tag`]. [`FetchAttribute`] and [`SearchKey`] say what to
+//! ask for; [`FetchItem::data`] types what comes back; [`sasl`] holds the mechanisms.
 
 #![no_std]
 

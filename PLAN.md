@@ -10,18 +10,19 @@ portfolio does not do.
 ## Shape
 
 One crate, `imapkit`, `no_std` + `alloc`, no `unsafe`, sans-I/O: octets in, octets and events out. The caller supplies
-sockets, TLS and time. `mxkit-core` supplies line framing and base64.
+sockets, TLS and time. `mxkit-core` supplies line framing and base64, `mxkit-sasl` the SASL mechanisms.
 
 | Layer | Module | Does |
 |---|---|---|
 | framing | `frame` | lines and literals into whole commands or responses, within limits |
 | data | `value` | atoms, strings, literals and lists as a tree |
-| responses | `response` | typed status, mailbox and message responses |
-| commands | `command` | writing a command without injection; reading one |
-| session | `client` | tags, states, STARTTLS, LOGIN, AUTHENTICATE, SELECT, LOGOUT |
+| responses | `response`, `message` | typed status and mailbox responses; envelopes, body structures, sections |
+| names | `utf7` | modified UTF-7 |
+| commands | `command`, `fetch`, `search` | writing a command without injection; reading one; FETCH and SEARCH arguments |
+| session | `client` | tags, states, pipelining, what commands collect, AUTHENTICATE, APPEND |
 
 Framing is incremental; parsing works on a whole frame. That keeps one incremental state machine to test at every
-split, at the price of holding a frame in memory (`imap.frame.stream` lifts that for large literals).
+split, at the price of holding a frame in memory. A caller that asks gets large body sections in pieces instead.
 
 `Limits::literal` and `Limits::total` bound memory; a parsed literal is copied out of its frame, so the peak for one
 response is about twice `total`.
@@ -31,12 +32,16 @@ response is about twice `total`.
 The target is `IMAP4rev2` (RFC 9051), with `IMAP4rev1` behaviour wherever a server advertises rev1, which includes a
 server advertising both until `ENABLE`. See [docs/rfc-map.md](docs/rfc-map.md).
 
-## Known limits of M1
+## Known limits of M2
 
-- One command in flight.
-- Mailbox names are passed as they go on the wire: no modified UTF-7 yet.
 - A header name sent as a literal inside a `BODY[HEADER.FIELDS (...)]` section of a response is refused.
 - A response of an unknown extension that does not follow the generic grammar ends the session.
+- `SEARCH` sends no result options (`RETURN`), and the only charset it names is UTF-8.
+- `APPEND` sends one message as a `literal`: no NUL, no `literal8`, no `UTF8` data item.
+- `UID EXPUNGE` and `MOVE` are M3; `EXPUNGE` removes every message flagged `\Deleted`.
+- A server that answers `STATUS` under another spelling of the name (other than `INBOX` in another case) has its
+  answer reported as data, not collected.
+- Octets that carry a password or token wait in the output buffer, and are not zeroed by this crate.
 
 ## Not in scope
 
@@ -64,6 +69,9 @@ A hostile server or client, and an active attacker before TLS.
 - Lengths are checked when announced, before any allocation; lines, totals, value counts and nesting are bounded.
 - A bare CR or LF is an error. Text of status responses is never read as a literal announcement.
 - A caller's value with CR, LF or NUL is not written.
+- What a command collects from a hostile server is bounded by the same limits as one response; challenges are
+  counted; a mechanism that could negotiate a security layer is not sent; `OK` to a SCRAM exchange counts only
+  with the server's proof.
 - Clear text after STARTTLS ends the session; capabilities learned before TLS are discarded; data that the state does
   not allow is ignored; credentials need TLS unless the caller says otherwise.
 - `Debug` and errors carry no credential.
