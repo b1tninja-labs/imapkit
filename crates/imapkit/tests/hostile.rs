@@ -92,7 +92,7 @@ fn garbage_never_panics() {
             let mut framer = if server_side {
                 Framer::commands(limits)
             } else {
-                Framer::responses(limits)
+                Framer::responses(limits).stream_sections_over(2)
             };
             for piece in input.chunks(step) {
                 framer.push(piece);
@@ -104,14 +104,14 @@ fn garbage_never_panics() {
                         Ok(Some(FrameEvent::Frame(f))) => {
                             parsed += u32::from(Response::parse(&f, &limits).is_ok());
                         }
-                        Ok(Some(FrameEvent::Continue)) => {}
+                        Ok(Some(_)) => {}
                         Ok(None) | Err(_) => break,
                     }
                 }
                 assert!(framer.buffered() <= limits.total + step);
             }
         }
-        let mut client = Client::new(Transport::Tls, limits);
+        let mut client = Client::new(Transport::Tls, limits).stream_sections_over(2);
         let _ = client.receive(b"* PREAUTH [CAPABILITY IMAP4rev2] x\r\n");
         let _ = client.poll();
         let _ = client.select(b"INBOX");

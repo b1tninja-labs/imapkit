@@ -67,12 +67,6 @@ fn imap_command_append() {
 }
 
 #[test]
-#[ignore = "imap.frame.stream"]
-fn imap_frame_stream() {
-    unimplemented!();
-}
-
-#[test]
 #[ignore = "imap.ext.idle"]
 fn imap_ext_idle() {
     unimplemented!();

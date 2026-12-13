@@ -21,6 +21,8 @@ pub enum Content<'a> {
     Nil,
     /// The octets.
     Octets(&'a [u8]),
+    /// This many octets, already delivered in pieces.
+    Streamed(u64),
 }
 
 /// One mailbox of an address list. A member the server sent as `NIL` is `None`.
@@ -242,7 +244,10 @@ impl FetchItem {
                     part: part_number(section)?,
                     origin,
                     content: content(value)?,
-                    literal8: matches!(value, Value::Literal { binary: true, .. }),
+                    literal8: matches!(
+                        value,
+                        Value::Literal { binary: true, .. } | Value::Streamed { binary: true, .. }
+                    ),
                 },
                 b"BINARY.SIZE" if origin.is_none() => MessageData::BinarySize {
                     part: part_number(section)?,
@@ -309,6 +314,9 @@ fn part_number(section: &[u8]) -> Result<Vec<u32>, Error> {
 }
 
 fn content(value: &Value) -> Result<Content<'_>, Error> {
+    if let &Value::Streamed { len, .. } = value {
+        return Ok(Content::Streamed(len));
+    }
     Ok(string(value)?.map_or(Content::Nil, Content::Octets))
 }
 

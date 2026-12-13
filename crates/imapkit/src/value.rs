@@ -22,6 +22,13 @@ pub enum Value {
         /// Whether it was a `~{n}` literal, which may hold NUL.
         binary: bool,
     },
+    /// A literal that was delivered in pieces as it arrived, and is not held.
+    Streamed {
+        /// How many octets it had.
+        len: u64,
+        /// Whether it was a `~{n}` literal.
+        binary: bool,
+    },
     /// A parenthesized list.
     List(Vec<Value>),
 }
@@ -38,7 +45,7 @@ impl Value {
     pub fn as_astring(&self) -> Option<&[u8]> {
         match self {
             Self::Atom(s) | Self::Quoted(s) | Self::Literal { data: s, .. } => Some(s),
-            Self::List(_) => None,
+            Self::Streamed { .. } | Self::List(_) => None,
         }
     }
 
@@ -222,9 +229,15 @@ impl<'a> Cursor<'a> {
             .ok_or(Error::Syntax("expected a value"))?;
         self.seg += 1;
         self.pos = 0;
-        Ok(Value::Literal {
-            data: lit.data.clone(),
-            binary: lit.binary,
+        Ok(match lit.streamed {
+            Some(len) => Value::Streamed {
+                len,
+                binary: lit.binary,
+            },
+            None => Value::Literal {
+                data: lit.data.clone(),
+                binary: lit.binary,
+            },
         })
     }
 

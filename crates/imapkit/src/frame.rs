@@ -10,6 +10,7 @@ use core::mem;
 use mxkit_core::{LineBuffer, LineError};
 
 use crate::error::{Error, Oversize};
+use crate::value::number;
 
 /// The bounds a receiver puts on its peer. The defaults suit a client reading responses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +27,9 @@ pub struct Limits {
     pub nodes: usize,
     /// The deepest nesting of parenthesized lists.
     pub depth: usize,
+    /// The longest literal that is delivered in pieces (see [`Framer::stream_sections_over`]). Such a literal is
+    /// not held, so it counts against neither [`literal`](Self::literal) nor [`total`](Self::total).
+    pub streamed: usize,
 }
 
 impl Default for Limits {
@@ -37,6 +41,7 @@ impl Default for Limits {
             non_sync_literal: 4096,
             nodes: 100_000,
             depth: 32,
+            streamed: 1 << 30,
         }
     }
 }
@@ -54,6 +59,8 @@ pub(crate) struct Literal {
     pub(crate) data: Vec<u8>,
     /// Whether it was written as `~{n}`, the form that may hold NUL.
     pub(crate) binary: bool,
+    /// The length of a literal that was delivered in pieces, so that `data` is empty.
+    pub(crate) streamed: Option<u64>,
 }
 
 /// One whole command or response as received. `Debug` shows only its shape: it may hold a password.
@@ -84,15 +91,45 @@ impl fmt::Debug for Frame {
     }
 }
 
-/// What [`Framer::next_event`] found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What [`Framer::next_event`] found. `Debug` shows no content.
+#[derive(Clone, PartialEq, Eq)]
 pub enum FrameEvent {
     /// A whole command or response.
     Frame(Frame),
     /// Only for commands: a synchronizing literal was announced, and the client is waiting for a command
     /// continuation request before it sends the octets.
     Continue,
+    /// A body section of a `FETCH` response follows in pieces: `len` octets as [`LiteralData`](Self::LiteralData),
+    /// and then the [`Frame`](Self::Frame) of the whole response, which holds only the length in its place.
+    LiteralBegin {
+        /// The message sequence number.
+        sequence: u32,
+        /// The item name, such as `BODY[]` or `BINARY[2]<0>`.
+        item: Vec<u8>,
+        /// The octets to come.
+        len: u64,
+    },
+    /// The next piece of the literal that [`LiteralBegin`](Self::LiteralBegin) announced.
+    LiteralData(Vec<u8>),
 }
+
+impl fmt::Debug for FrameEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Frame(frame) => f.debug_tuple("Frame").field(frame).finish(),
+            Self::Continue => f.write_str("Continue"),
+            Self::LiteralBegin { sequence, len, .. } => f
+                .debug_struct("LiteralBegin")
+                .field("sequence", sequence)
+                .field("len", len)
+                .finish_non_exhaustive(),
+            Self::LiteralData(data) => write!(f, "LiteralData({} octets)", data.len()),
+        }
+    }
+}
+
+/// The largest piece of a streamed literal.
+const PIECE: usize = 64 * 1024;
 
 #[derive(Clone)]
 struct Pending {
@@ -100,6 +137,7 @@ struct Pending {
     data: Vec<u8>,
     remaining: usize,
     binary: bool,
+    streamed: Option<u64>,
 }
 
 /// An incremental reader of commands or of responses.
@@ -115,6 +153,8 @@ pub struct Framer {
     pending: Option<Pending>,
     /// Octets of the command or response being read.
     total: usize,
+    /// Literals longer than this that hold a body section are delivered in pieces.
+    stream_over: Option<usize>,
     failed: Option<Error>,
 }
 
@@ -148,8 +188,18 @@ impl Framer {
             segments: Vec::new(),
             pending: None,
             total: 0,
+            stream_over: None,
             failed: None,
         }
+    }
+
+    /// Deliver the body sections of `FETCH` responses that are longer than `over` octets in pieces, as
+    /// [`FrameEvent::LiteralBegin`] and [`FrameEvent::LiteralData`], instead of holding them whole. Up to
+    /// [`Limits::streamed`] octets each; other literals are unaffected. A reader of commands ignores this.
+    #[must_use]
+    pub fn stream_sections_over(mut self, over: usize) -> Self {
+        self.stream_over = Some(over);
+        self
     }
 
     /// Append octets received from the transport.
@@ -183,15 +233,15 @@ impl Framer {
         })
     }
 
-    /// Fill the announced literal. `Ok(false)` when more octets are needed.
-    fn fill(&mut self) -> Result<bool, Error> {
+    /// Fill the announced literal, or hand over the next piece of a streamed one.
+    fn fill(&mut self) -> Result<Fill, Error> {
         let Some(p) = &mut self.pending else {
-            return Ok(true);
+            return Ok(Fill::Done);
         };
         while p.remaining > 0 {
-            let got = self.buf.take(p.remaining);
+            let got = self.buf.take(p.remaining.min(PIECE));
             if got.is_empty() {
-                return Ok(false);
+                return Ok(Fill::More);
             }
             // RFC 9051 section 9: a CHAR8 is never NUL. A server that sends one anyway cannot smuggle
             // anything inside a counted block, so only commands are refused.
@@ -199,6 +249,9 @@ impl Framer {
                 return Err(Error::Syntax("NUL in a literal"));
             }
             p.remaining -= got.len();
+            if p.streamed.is_some() {
+                return Ok(Fill::Piece(got));
+            }
             p.data.extend_from_slice(&got);
         }
         if let Some(p) = self.pending.take() {
@@ -207,10 +260,11 @@ impl Framer {
                 literal: Some(Literal {
                     data: p.data,
                     binary: p.binary,
+                    streamed: p.streamed,
                 }),
             });
         }
-        Ok(true)
+        Ok(Fill::Done)
     }
 
     fn line(&mut self) -> Result<Option<Vec<u8>>, Error> {
@@ -227,8 +281,10 @@ impl Framer {
 
     fn advance(&mut self) -> Result<Option<FrameEvent>, Error> {
         loop {
-            if !self.fill()? {
-                return Ok(None);
+            match self.fill()? {
+                Fill::Done => {}
+                Fill::More => return Ok(None),
+                Fill::Piece(data) => return Ok(Some(FrameEvent::LiteralData(data))),
             }
             let Some(mut line) = self.line()? else {
                 return Ok(None);
@@ -257,16 +313,34 @@ impl Framer {
             if m.non_sync && !self.commands {
                 return Err(Error::Syntax("non-synchronizing literal from a server"));
             }
-            if m.len > self.limits.literal || (m.non_sync && m.len > self.limits.non_sync_literal) {
+            let section = if self.commands || self.stream_over.is_none_or(|over| m.len <= over) {
+                None
+            } else {
+                let first = self.segments.first().map_or(&line[..], |s| &s.text);
+                fetch_sequence(first).zip(section_item(line.get(..m.start).unwrap_or(&[])))
+            };
+            let limit = if section.is_some() {
+                self.limits.streamed
+            } else {
+                self.limits.literal
+            };
+            if m.len > limit || (m.non_sync && m.len > self.limits.non_sync_literal) {
                 return Err(Error::TooLarge(Oversize::Literal));
             }
-            if m.len > self.limits.total.saturating_sub(self.total) {
+            if section.is_none() && m.len > self.limits.total.saturating_sub(self.total) {
                 return Err(Error::TooLarge(Oversize::Total));
             }
             if self.segments.len() >= self.limits.nodes {
                 return Err(Error::TooLarge(Oversize::Nodes));
             }
-            self.total += m.len;
+            let begin = section.map(|(sequence, item)| FrameEvent::LiteralBegin {
+                sequence,
+                item: item.to_vec(),
+                len: m.len as u64,
+            });
+            if begin.is_none() {
+                self.total += m.len;
+            }
             line.truncate(m.start);
             // The announced length is the peer's word: grow as the octets arrive.
             self.pending = Some(Pending {
@@ -274,7 +348,11 @@ impl Framer {
                 data: Vec::new(),
                 remaining: m.len,
                 binary: m.binary,
+                streamed: begin.is_some().then_some(m.len as u64),
             });
+            if begin.is_some() {
+                return Ok(begin);
+            }
             if self.commands && !m.non_sync {
                 return Ok(Some(FrameEvent::Continue));
             }
@@ -292,6 +370,42 @@ fn is_data_line(line: &[u8]) -> bool {
     !["OK", "NO", "BAD", "PREAUTH", "BYE"]
         .iter()
         .any(|s| word.eq_ignore_ascii_case(s.as_bytes()))
+}
+
+enum Fill {
+    Done,
+    More,
+    Piece(Vec<u8>),
+}
+
+/// The message sequence number of a line that starts `* n FETCH `.
+fn fetch_sequence(line: &[u8]) -> Option<u32> {
+    let mut words = line.strip_prefix(b"* ")?.split(|&b| b == b' ');
+    let sequence = u32::try_from(number(words.next()?)?).ok()?;
+    words
+        .next()?
+        .eq_ignore_ascii_case(b"FETCH")
+        .then_some(sequence)
+}
+
+/// The item name when `text`, the line before a literal, ends with `BODY[...]` or `BINARY[...]`, an optional
+/// origin and one space: only those are body content. Anything else, such as an envelope member, is held.
+fn section_item(text: &[u8]) -> Option<&[u8]> {
+    let item = text.strip_suffix(b" ")?;
+    let starts = |at: usize, name: &[u8]| {
+        item.get(at..at + name.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(name))
+    };
+    let start = (0..item.len())
+        .rev()
+        .find(|&at| starts(at, b"BODY[") || starts(at, b"BINARY["))?;
+    let item = item.get(start..)?;
+    let close = item.iter().rposition(|&b| b == b']')?;
+    match item.get(close + 1..)? {
+        [] => Some(item),
+        [b'<', digits @ .., b'>'] if number(digits).is_some() => Some(item),
+        _ => None,
+    }
 }
 
 struct Marker {

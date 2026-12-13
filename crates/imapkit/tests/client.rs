@@ -498,3 +498,28 @@ fn a_wire_error_ends_the_session() {
     assert_eq!(c.receive(b"x"), Err(e));
     assert_eq!(c.capability(), Err(e));
 }
+
+#[test]
+fn streamed_sections_reach_the_caller_only_with_a_mailbox() {
+    let response = "* 1 FETCH (BODY[] {5}\r\nhello)\r\n";
+    let mut c = authenticated("IMAP4rev2").stream_sections_over(2);
+    assert_eq!(feed(&mut c, response), []);
+    c.select(b"INBOX").unwrap();
+    feed(&mut c, "A1 OK done\r\n");
+    let events = feed(&mut c, response);
+    assert_eq!(
+        events[..2],
+        [
+            Event::LiteralBegin {
+                sequence: 1,
+                item: b"BODY[]".to_vec(),
+                len: 5
+            },
+            Event::LiteralData(b"hello".to_vec()),
+        ]
+    );
+    assert!(matches!(
+        events[2],
+        Event::Data(Data::Fetch { sequence: 1, .. })
+    ));
+}

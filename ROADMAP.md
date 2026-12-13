@@ -7,7 +7,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | Milestone | Content | Rows ok | Rows open |
 |---|---|---|---|
 | M1 | Wire grammar and client session | 50 | 0 |
-| M2 | Everyday mail against rev1 and rev2 servers | 4 | 12 |
+| M2 | Everyday mail against rev1 and rev2 servers | 5 | 11 |
 | M3 | Extensions | 0 | 10 |
 | M4 | Server side | 0 | 4 |
 
@@ -94,7 +94,7 @@ Mailbox names, the remaining base commands, typed message attributes and SASL.
 | [ok] | `imap.response.envelope`: ENVELOPE and address lists are typed, groups included. | RFC 9051 §7.5.2 | `crates/imapkit/tests/message.rs::envelopes_and_address_groups_are_typed` |
 | [ok] | `imap.response.bodystructure`: BODY and BODYSTRUCTURE are typed, tolerating unknown extension data. | RFC 9051 §7.5.2 | `crates/imapkit/tests/message.rs::body_structures_are_typed_and_unknown_extension_data_is_kept` |
 | [ok] | `imap.response.binary`: BINARY, BINARY.SIZE and literal8 results are typed. | RFC 9051 §7.5.2 | `crates/imapkit/tests/message.rs::binary_sections_sizes_and_literal8_are_typed` |
-| [open] | `imap.frame.stream`: A large literal is delivered in pieces without holding it whole. | RFC 9051 §4.3 | `crates/imapkit/tests/roadmap_stubs.rs::imap_frame_stream` |
+| [ok] | `imap.frame.stream`: A large literal is delivered in pieces without holding it whole. | RFC 9051 §4.3 | `crates/imapkit/tests/frame.rs::a_large_body_is_delivered_in_pieces_without_holding_it` |
 
 ## M3: Extensions
 

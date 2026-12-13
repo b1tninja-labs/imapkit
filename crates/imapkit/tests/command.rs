@@ -167,6 +167,7 @@ fn what_is_written_reads_back_as_the_same_values() {
             match framer.next_event().unwrap().unwrap() {
                 FrameEvent::Continue => {}
                 FrameEvent::Frame(f) => break f,
+                other => panic!("{other:?}"),
             }
         };
         let parsed = CommandLine::parse(&frame, &Limits::default()).unwrap();

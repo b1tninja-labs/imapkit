@@ -1,6 +1,9 @@
 //! Framing: lines, literals and limits (RFC 9051 sections 2.2 and 4.3, RFC 7888).
 
-use imapkit::{Command, CommandLine, Encoding, Error, FrameEvent, Framer, Limits, Oversize, Value};
+use imapkit::{
+    Command, CommandLine, Content, Data, Encoding, Error, FrameEvent, Framer, Limits, MessageData,
+    Oversize, Response, Value,
+};
 use mxkit_core::LineError;
 
 /// Push `input` in pieces of `step` octets and collect every event.
@@ -207,4 +210,116 @@ fn frame_debug_shows_no_content() {
     let shown = format!("{command:?}");
     assert!(!shown.contains("secret"), "{shown}");
     assert_eq!(command.encode("A1", Encoding::default()).unwrap().len(), 1);
+}
+
+/// Feed `input` in pieces of `step` octets and collect what comes out, noting the most that was ever buffered.
+fn stream(input: &[u8], step: usize, limits: Limits) -> (Vec<FrameEvent>, usize) {
+    let mut framer = Framer::responses(limits).stream_sections_over(16);
+    let (mut events, mut peak) = (Vec::new(), 0);
+    for piece in input.chunks(step) {
+        framer.push(piece);
+        while let Some(e) = framer.next_event().unwrap() {
+            events.push(e);
+        }
+        peak = peak.max(framer.buffered());
+    }
+    (events, peak)
+}
+
+#[test]
+fn a_large_body_is_delivered_in_pieces_without_holding_it() {
+    // Larger than the literal and total limits, which bound only what is held.
+    let body: Vec<u8> = (0..200_000u32)
+        .map(|i| b'a' + u8::try_from(i % 26).unwrap())
+        .collect();
+    let limits = Limits {
+        literal: 100,
+        total: 300,
+        ..Limits::default()
+    };
+    let mut input = format!(
+        "* 12 FETCH (UID 7 BODY[HEADER.FIELDS (DATE)]<0> {{{}}}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    input.extend_from_slice(&body);
+    input.extend_from_slice(
+        b" FLAGS (\\Seen) BINARY[1] ~{20}\r\n\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0)\r\n",
+    );
+    for step in [1, 7, 4096] {
+        let (events, peak) = stream(&input, step, limits);
+        // At most a partial line and the last piece pushed: never the literal.
+        assert!(peak <= 100 + step, "{peak} buffered at step {step}");
+        assert_eq!(
+            events[0],
+            FrameEvent::LiteralBegin {
+                sequence: 12,
+                item: b"BODY[HEADER.FIELDS (DATE)]<0>".to_vec(),
+                len: 200_000,
+            },
+            "step {step}"
+        );
+        let mut got = Vec::new();
+        let mut at = 1;
+        while let FrameEvent::LiteralData(data) = &events[at] {
+            assert!(data.len() <= 64 * 1024);
+            got.extend_from_slice(data);
+            at += 1;
+        }
+        assert_eq!(got, body, "step {step}");
+        assert!(
+            matches!(&events[at], FrameEvent::LiteralBegin { item, len: 20, .. } if item == b"BINARY[1]")
+        );
+        let Some(FrameEvent::Frame(frame)) = events.last() else {
+            panic!("no frame");
+        };
+        let Ok(Response::Untagged(Data::Fetch { items, .. })) = Response::parse(frame, &limits)
+        else {
+            panic!("not a FETCH");
+        };
+        assert_eq!(
+            items[1].data().unwrap(),
+            MessageData::Section {
+                section: b"HEADER.FIELDS (DATE)",
+                origin: Some(0),
+                content: Content::Streamed(200_000),
+            }
+        );
+        assert!(matches!(
+            items[3].data().unwrap(),
+            MessageData::Binary {
+                content: Content::Streamed(20),
+                literal8: true,
+                ..
+            }
+        ));
+    }
+    assert!(!format!("{:?}", stream(&input, 4096, limits).0).contains("abcdef"));
+}
+
+#[test]
+fn only_body_sections_are_streamed_and_a_stream_has_its_own_limit() {
+    // An envelope member, a mailbox name, a quoted look-alike and an unselected line are held as usual.
+    for input in [
+        &b"* 1 FETCH (ENVELOPE (NIL {20}\r\nxxxxxxxxxxxxxxxxxxxx NIL))\r\n"[..],
+        b"* 1 FETCH (ENVELOPE (\"BODY[]\" {20}\r\nxxxxxxxxxxxxxxxxxxxx NIL))\r\n",
+        b"* LIST () \"/\" BODY[] {20}\r\nxxxxxxxxxxxxxxxxxxxx\r\n",
+    ] {
+        let (events, _) = stream(input, 5, Limits::default());
+        assert!(matches!(&events[..], [FrameEvent::Frame(_)]), "{input:?}");
+    }
+    // A short body is held too.
+    let (events, _) = stream(
+        b"* 1 FETCH (BODY[] {16}\r\nxxxxxxxxxxxxxxxx)\r\n",
+        5,
+        Limits::default(),
+    );
+    assert!(matches!(&events[..], [FrameEvent::Frame(_)]));
+    let limits = Limits {
+        streamed: 1000,
+        ..Limits::default()
+    };
+    let mut framer = Framer::responses(limits).stream_sections_over(16);
+    framer.push(b"* 1 FETCH (BODY[] {1001}\r\n");
+    assert_eq!(framer.next_event(), Err(Error::TooLarge(Oversize::Literal)));
 }

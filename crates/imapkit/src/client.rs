@@ -87,6 +87,18 @@ pub enum Event {
     /// An `AUTHENTICATE` challenge in base64, not yet decoded. Answer with [`Client::respond`] or
     /// [`Client::cancel`].
     Challenge(Vec<u8>),
+    /// A body section follows in pieces, after [`Client::stream_sections_over`]: `len` octets as
+    /// [`LiteralData`](Self::LiteralData), and then the [`Data::Fetch`] of the whole response.
+    LiteralBegin {
+        /// The message sequence number.
+        sequence: u32,
+        /// The item name, such as `BODY[]`.
+        item: Vec<u8>,
+        /// The octets to come.
+        len: u64,
+    },
+    /// The next piece of that body section.
+    LiteralData(Vec<u8>),
     /// STARTTLS was accepted. Negotiate TLS, then call [`Client::tls_established`].
     StartTls,
     /// The server is closing the connection.
@@ -171,6 +183,7 @@ pub struct Client {
     pending: Option<Pending>,
     output: Vec<u8>,
     tags: u64,
+    stream_over: Option<usize>,
     failed: Option<ClientError>,
 }
 
@@ -200,6 +213,7 @@ impl Client {
             pending: None,
             output: Vec::new(),
             tags: 0,
+            stream_over: None,
             failed: None,
         }
     }
@@ -209,6 +223,16 @@ impl Client {
     #[must_use]
     pub fn allow_cleartext(mut self) -> Self {
         self.allow_cleartext = true;
+        self
+    }
+
+    /// Deliver body sections longer than `over` octets in pieces, as [`Event::LiteralBegin`] and
+    /// [`Event::LiteralData`], instead of holding them whole (see [`Framer::stream_sections_over`]). Call it
+    /// before the first octet is received.
+    #[must_use]
+    pub fn stream_sections_over(mut self, over: usize) -> Self {
+        self.stream_over = Some(over);
+        self.framer = self.responses();
         self
     }
 
@@ -275,6 +299,18 @@ impl Client {
                 Ok(Some(FrameEvent::Frame(frame))) => Response::parse(&frame, &self.limits)
                     .map_err(ClientError::Wire)
                     .and_then(|r| self.handle(r)),
+                Ok(Some(FrameEvent::LiteralBegin {
+                    sequence,
+                    item,
+                    len,
+                })) => Ok(self.mailbox_open().then_some(Event::LiteralBegin {
+                    sequence,
+                    item,
+                    len,
+                })),
+                Ok(Some(FrameEvent::LiteralData(data))) => {
+                    Ok(self.mailbox_open().then_some(Event::LiteralData(data)))
+                }
                 Ok(Some(FrameEvent::Continue) | None) => break,
                 Err(e) => Err(e.into()),
             };
@@ -300,7 +336,7 @@ impl Client {
         self.tls_pending = false;
         self.tls = true;
         self.capabilities = None;
-        self.framer = Framer::responses(self.limits);
+        self.framer = self.responses();
         Ok(())
     }
 
@@ -453,6 +489,23 @@ impl Client {
     /// session does not send yet.
     fn rev2_only(&self) -> bool {
         self.has_capability("IMAP4rev2") && !self.has_capability("IMAP4rev1")
+    }
+
+    fn responses(&self) -> Framer {
+        let framer = Framer::responses(self.limits);
+        match self.stream_over {
+            Some(over) => framer.stream_sections_over(over),
+            None => framer,
+        }
+    }
+
+    /// Whether message data means something now (RFC 9051 section 11.3).
+    fn mailbox_open(&self) -> bool {
+        self.state == State::Selected
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|p| p.kind == CommandKind::Select)
     }
 
     fn alive(&self) -> Result<(), ClientError> {
@@ -674,11 +727,7 @@ impl Client {
             _ if !authenticated => return None,
             _ => {}
         }
-        let selecting = self
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.kind == CommandKind::Select);
-        let open = selecting || self.state == State::Selected;
+        let open = self.mailbox_open();
         // Section 11.3: message data means nothing without a selected mailbox.
         if !open
             && matches!(
