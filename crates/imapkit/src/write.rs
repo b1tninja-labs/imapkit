@@ -212,6 +212,73 @@ fn value(out: &mut Vec<u8>, v: &Value, depth: usize) -> Written {
     }
 }
 
+/// An `envelope`, whose address lists are `"(" 1*address ")"` with nothing between the addresses
+/// (RFC 9051 section 9). What has another shape is written as any value.
+fn envelope(out: &mut Vec<u8>, v: &Value, depth: usize) -> Written {
+    let members = match v {
+        Value::List(members) if members.len() == 10 && depth < DEPTH => members,
+        _ => return value(out, v, depth),
+    };
+    out.push(b'(');
+    for (i, member) in members.iter().enumerate() {
+        if i > 0 {
+            out.push(b' ');
+        }
+        match member {
+            // `From`, `Sender`, `Reply-To`, `To`, `Cc` and `Bcc`.
+            Value::List(addresses) if (2..8).contains(&i) => {
+                out.push(b'(');
+                for address in addresses {
+                    value(out, address, depth + 2)?;
+                }
+                out.push(b')');
+            }
+            _ => value(out, member, depth + 1)?,
+        }
+    }
+    out.push(b')');
+    Ok(())
+}
+
+/// A `body`: the parts of a multipart are `1*body`, with nothing between them, and a `message/rfc822` part
+/// holds an envelope and a body of its own (RFC 9051 section 9). What has another shape is written as any
+/// value.
+fn body(out: &mut Vec<u8>, v: &Value, depth: usize) -> Written {
+    let fields = match v {
+        Value::List(fields) if depth < DEPTH => fields,
+        _ => return value(out, v, depth),
+    };
+    let parts = fields
+        .iter()
+        .take_while(|field| matches!(field, Value::List(_)))
+        .count();
+    let is = |i: usize, names: &[&[u8]]| {
+        fields
+            .get(i)
+            .and_then(Value::as_astring)
+            .is_some_and(|got| names.iter().any(|n| got.eq_ignore_ascii_case(n)))
+    };
+    let message = parts == 0 && is(0, &[b"MESSAGE"]) && is(1, &[b"RFC822", b"GLOBAL"]);
+    out.push(b'(');
+    for (i, field) in fields.iter().enumerate() {
+        // Only between the parts of a multipart is there no space.
+        if i > 0 && i >= parts {
+            out.push(b' ');
+        }
+        if i < parts {
+            body(out, field, depth + 1)?;
+        } else if message && i == 7 {
+            envelope(out, field, depth + 1)?;
+        } else if message && i == 8 {
+            body(out, field, depth + 1)?;
+        } else {
+            value(out, field, depth + 1)?;
+        }
+    }
+    out.push(b')');
+    Ok(())
+}
+
 fn number(out: &mut Vec<u8>, n: u64) -> Written {
     require(i64::try_from(n).is_ok())?;
     out.extend_from_slice(format!(" {n}").as_bytes());
@@ -447,7 +514,15 @@ fn write_data(out: &mut Vec<u8>, data: &Data) -> Written {
                 }
                 raw_atom(out, &item.name)?;
                 out.push(b' ');
-                value(out, &item.value, 1)?;
+                if item.name.eq_ignore_ascii_case(b"ENVELOPE") {
+                    envelope(out, &item.value, 1)?;
+                } else if item.name.eq_ignore_ascii_case(b"BODY")
+                    || item.name.eq_ignore_ascii_case(b"BODYSTRUCTURE")
+                {
+                    body(out, &item.value, 1)?;
+                } else {
+                    value(out, &item.value, 1)?;
+                }
             }
             out.push(b')');
             Ok(())

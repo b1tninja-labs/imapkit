@@ -776,3 +776,20 @@ fn an_opening_bracket_in_an_ordinary_atom_is_an_atom_character() {
     };
     assert_eq!(items[0].name, b"body[HEADER.FIELDS (DATE FROM)]<0>");
 }
+
+/// RFC 9051 section 9: `1*address` and `1*body` have no space between the lists, unlike every other list of
+/// lists in an `ENVELOPE` or a `BODYSTRUCTURE`.
+#[test]
+fn addresses_and_body_parts_are_written_without_spaces_between_them() {
+    let wire = concat!(
+        "* 1 FETCH (ENVELOPE (NIL \"s\" ((NIL NIL \"a\" \"b\")(NIL NIL \"c\" \"d\")) NIL NIL ",
+        "((NIL NIL \"e\" \"f\")) NIL NIL NIL NIL) ",
+        "BODYSTRUCTURE ((\"MESSAGE\" \"RFC822\" NIL NIL NIL \"7BIT\" 9 ",
+        "(NIL NIL ((NIL NIL \"a\" \"b\")(NIL NIL \"c\" \"d\")) NIL NIL NIL NIL NIL NIL NIL) ",
+        "((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 1 1)",
+        "(\"TEXT\" \"HTML\" NIL NIL NIL \"7BIT\" 1 1) \"ALTERNATIVE\") 3)",
+        "(\"TEXT\" \"PLAIN\" NIL NIL NIL \"7BIT\" 1 1) \"MIXED\" (\"BOUNDARY\" \"x\") NIL (\"en\" \"de\")))",
+    );
+    let written = Response::Untagged(data(wire)).encode().unwrap();
+    assert_eq!(String::from_utf8(written).unwrap(), format!("{wire}\r\n"));
+}
