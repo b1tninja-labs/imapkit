@@ -174,7 +174,7 @@ fn completions_move_the_state_and_one_command_is_taken_at_a_time() {
     let (mut server, greeting) = server(Transport::Tls, config);
     assert_eq!(
         greeting,
-        "* OK [CAPABILITY IMAP4rev2 IMAP4rev1 SASL-IR AUTH=PLAIN AUTH=SCRAM-SHA-256] ready\r\n"
+        "* OK [CAPABILITY IMAP4rev2 IMAP4rev1 IDLE ENABLE SASL-IR AUTH=PLAIN AUTH=SCRAM-SHA-256] ready\r\n"
     );
     assert_eq!(server.state(), State::NotAuthenticated);
     assert!(server.complete(Status::Ok, None, "x").is_err());
@@ -349,7 +349,7 @@ fn passwords_are_not_taken_in_clear() {
     let (mut server, greeting) = server(Transport::Cleartext, config);
     assert_eq!(
         greeting,
-        "* OK [CAPABILITY IMAP4rev2 IMAP4rev1 AUTH=SCRAM-SHA-256 STARTTLS LOGINDISABLED] ready\r\n"
+        "* OK [CAPABILITY IMAP4rev2 IMAP4rev1 IDLE ENABLE AUTH=SCRAM-SHA-256 STARTTLS LOGINDISABLED] ready\r\n"
     );
     // Refused before the continuation request, so the password is never asked for.
     assert_eq!(feed(&mut server, "a LOGIN user {6}\r\n"), []);
@@ -395,7 +395,7 @@ fn what_is_piped_behind_starttls_is_thrown_away() {
     assert_eq!(feed(&mut server, "e CAPABILITY\r\n"), []);
     assert_eq!(
         sent(&mut server),
-        "* CAPABILITY IMAP4rev2 IMAP4rev1\r\ne OK CAPABILITY completed\r\n"
+        "* CAPABILITY IMAP4rev2 IMAP4rev1 IDLE ENABLE\r\ne OK CAPABILITY completed\r\n"
     );
     assert_eq!(command(&mut server, "f LOGIN user secret\r\n").0, "LOGIN");
 
@@ -699,5 +699,46 @@ fn many_literals_behind_a_long_first_line_are_read_promptly() {
         started.elapsed() < std::time::Duration::from_secs(10),
         "{:?}",
         started.elapsed()
+    );
+}
+
+/// What the server takes off the wire itself it announces only as far as it can. RFC 7888 sections 3 and 5:
+/// `LITERAL+` promises a non-synchronizing literal of any size, and is not sent together with `LITERAL-`. RFC
+/// 4978 section 3: `COMPRESS=DEFLATE` promises a command this server does not have.
+#[test]
+fn what_the_server_cannot_honour_is_not_announced() {
+    let listed = ["LITERAL+", "LITERAL-", "compress=deflate"];
+    let (_, greeting) = server(Transport::Tls, config(&listed));
+    assert_eq!(
+        greeting,
+        "* OK [CAPABILITY IMAP4rev2 IMAP4rev1 IDLE ENABLE LITERAL-] ready\r\n"
+    );
+    // Limits that take any literal unasked make `LITERAL+` true.
+    let limits = Limits {
+        non_sync_literal: Limits::default().literal,
+        ..Limits::default()
+    };
+    let mut server = Server::new(Transport::Tls, config(&listed), limits).unwrap();
+    assert_eq!(
+        sent(&mut server),
+        "* OK [CAPABILITY IMAP4rev2 IMAP4rev1 IDLE ENABLE LITERAL+] ready\r\n"
+    );
+}
+
+/// RFC 2177 section 3 and RFC 5161: a rev1 client uses `IDLE` and `ENABLE` only where they are listed, though
+/// `IMAP4rev2` has both (RFC 9051 appendix E).
+#[test]
+fn idle_and_enable_are_announced_without_being_asked_for() {
+    let (_, greeting) = server(Transport::Tls, ServerConfig::default());
+    assert_eq!(
+        greeting,
+        "* OK [CAPABILITY IMAP4rev2 IMAP4rev1 IDLE ENABLE] ready\r\n"
+    );
+    // Listing them again adds nothing.
+    let (mut server, _) = server(Transport::Tls, config(&["idle", "ENABLE"]));
+    assert_eq!(feed(&mut server, "a CAPABILITY\r\n"), []);
+    assert_eq!(
+        sent(&mut server),
+        "* CAPABILITY IMAP4rev2 IMAP4rev1 IDLE ENABLE\r\na OK CAPABILITY completed\r\n"
     );
 }

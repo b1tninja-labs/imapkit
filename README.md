@@ -19,7 +19,7 @@ and the protocol of a server.
 - Extensions in the client, each only when the server announces it: `IDLE`, `NAMESPACE`, `UIDPLUS`, `MOVE`,
   `CONDSTORE`, `QRESYNC`, `ID`, `LIST-EXTENDED`, `SPECIAL-USE` and `COMPRESS` (the driver does the compressing).
 - A server end: it takes each command only in the states that allow it, handles `STARTTLS`, `LOGOUT`, `IDLE` and
-  SASL continuations, refuses passwords in clear, answers an oversized synchronizing literal with `BAD`, and writes
+  SASL continuations, announces `IDLE` and `ENABLE` for rev1 clients, refuses passwords in clear, answers an oversized synchronizing literal with `BAD`, and writes
   typed responses without letting a value end a line. It holds no mail: the application carries out the commands.
 
 ## What does not work

@@ -19,8 +19,14 @@ use crate::write::ResponseError;
 /// What the server offers and requires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
-    /// Capabilities beyond `IMAP4rev2` and `IMAP4rev1`, such as `AUTH=PLAIN`, `SASL-IR` or `ID`. The server
-    /// adds `STARTTLS` and `LOGINDISABLED` itself. Announce only what the application carries out.
+    /// Capabilities beyond `IMAP4rev2` and `IMAP4rev1`, such as `AUTH=PLAIN`, `SASL-IR` or `ID`. Announce only
+    /// what the application carries out.
+    ///
+    /// The server adds `IDLE`, `ENABLE`, `STARTTLS` and `LOGINDISABLED` itself. It leaves out
+    /// `COMPRESS=DEFLATE`, which it cannot do, and `LITERAL+` unless [`Limits::non_sync_literal`] is at least
+    /// [`Limits::literal`]; with `LITERAL+` announced it leaves out `LITERAL-`. Before authentication
+    /// [`preauth_literal`](Self::preauth_literal) still bounds a literal, and a longer non-synchronizing one
+    /// ends the session with `BYE` (RFC 7888 section 4).
     pub capabilities: Vec<String>,
     /// Offer `STARTTLS` on a clear-text connection.
     pub starttls: bool,
@@ -281,14 +287,29 @@ impl Server {
     /// What is announced now.
     #[must_use]
     pub fn capabilities(&self) -> Vec<String> {
-        let mut out: Vec<String> = ["IMAP4rev2", "IMAP4rev1"].map(String::from).into();
+        // `IMAP4rev2` has `IDLE` and `ENABLE`, but a rev1 client looks for their names (RFC 2177 section 3).
+        let mut out: Vec<String> = ["IMAP4rev2", "IMAP4rev1", "IDLE", "ENABLE"]
+            .map(String::from)
+            .into();
+        // RFC 7888: `LITERAL+` takes a non-synchronizing literal of any size, and excludes `LITERAL-`.
+        let any_size = self.limits.non_sync_literal >= self.limits.literal;
+        let plus = any_size
+            && self
+                .config
+                .capabilities
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case("LITERAL+"));
         for capability in &self.config.capabilities {
             let password = capability
                 .split_once('=')
                 .is_some_and(|(k, m)| k.eq_ignore_ascii_case("AUTH") && self.would_expose(m));
-            let ours = ["STARTTLS", "LOGINDISABLED"]
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(capability));
+            // What this end would have to do itself and either announces itself or cannot do.
+            let is = |c: &str| capability.eq_ignore_ascii_case(c);
+            let ours = is("STARTTLS")
+                || is("LOGINDISABLED")
+                || is("COMPRESS=DEFLATE")
+                || (is("LITERAL+") && !any_size)
+                || (is("LITERAL-") && plus);
             let listed = out.iter().any(|c| c.eq_ignore_ascii_case(capability));
             if !(password || ours || listed) {
                 out.push(capability.clone());

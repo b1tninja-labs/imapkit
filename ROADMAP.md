@@ -9,7 +9,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | M1 | Wire grammar and client session | 51 | 0 |
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
-| M4 | Server side | 4 | 0 |
+| M4 | Server side | 6 | 0 |
 
 ## Order across the mail family
 
@@ -124,6 +124,8 @@ The same grammar from the other end.
 | [ok] | `imap.server.session`: A server state machine accepts each command only in its states. | RFC 9051 §6.1 | `crates/imapkit/tests/server.rs::each_command_is_accepted_only_in_its_states` |
 | [ok] | `imap.server.starttls`: A server discards or fails on data pipelined behind STARTTLS. | RFC 9051 §6.2.1 | `crates/imapkit/tests/server.rs::what_is_piped_behind_starttls_is_thrown_away` |
 | [ok] | `imap.server.literal-reject`: An oversized synchronizing literal is answered with BAD and the session continues. | RFC 7888 §4 | `crates/imapkit/tests/server.rs::an_oversized_synchronizing_literal_is_answered_bad_and_the_session_continues` |
+| [ok] | `imap.server.capabilities`: A server does not announce `LITERAL+` or `COMPRESS=DEFLATE` when it cannot honour them. | RFC 7888 §5 | `crates/imapkit/tests/server.rs::what_the_server_cannot_honour_is_not_announced` |
+| [ok] | `imap.server.rev1-names`: A server announces `IDLE` and `ENABLE`, which a rev1 client looks for. | RFC 2177 §3 | `crates/imapkit/tests/server.rs::idle_and_enable_are_announced_without_being_asked_for` |
 
 ## Open owner decisions
 
