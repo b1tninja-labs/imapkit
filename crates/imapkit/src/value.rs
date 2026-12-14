@@ -182,7 +182,7 @@ impl<'a> Cursor<'a> {
                 0x80.. if self.strict => return Err(Error::Syntax("8-bit octet in an atom")),
                 // `[` is an `ATOM-CHAR` too: only after these names does it open a section.
                 b'[' if names_a_section(text.get(start..self.pos).unwrap_or(&[])) => {
-                    self.section()?
+                    self.section()?;
                 }
                 _ => self.pos += 1,
             }

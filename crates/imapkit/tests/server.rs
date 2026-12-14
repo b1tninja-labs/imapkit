@@ -669,12 +669,12 @@ fn a_bracket_in_a_mailbox_name_neither_fails_nor_joins_arguments() {
 #[test]
 fn a_literal8_is_refused_outside_append() {
     let mut server = in_state(State::NotAuthenticated);
-    assert!(feed(&mut server, "a LOGIN admin ~{3+}\r\na\0b\r\n").is_empty());
+    assert_eq!(feed(&mut server, "a LOGIN admin ~{3+}\r\na\0b\r\n"), []);
     assert!(sent(&mut server).starts_with("a BAD "));
-    assert!(feed(&mut server, "b ID (\"name\" ~{3+}\r\na\0b)\r\n").is_empty());
+    assert_eq!(feed(&mut server, "b ID (\"name\" ~{3+}\r\na\0b)\r\n"), []);
     assert!(sent(&mut server).starts_with("b BAD "));
     let mut server = in_state(State::Authenticated);
-    assert!(feed(&mut server, "c SELECT ~{3+}\r\na\0b\r\n").is_empty());
+    assert_eq!(feed(&mut server, "c SELECT ~{3+}\r\na\0b\r\n"), []);
     assert!(sent(&mut server).starts_with("c BAD "));
     assert_eq!(
         command(&mut server, "d APPEND x ~{3+}\r\na\0b\r\n"),
