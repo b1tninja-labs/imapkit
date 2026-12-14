@@ -663,3 +663,21 @@ fn a_bracket_in_a_mailbox_name_neither_fails_nor_joins_arguments() {
         ("RENAME".into(), 2)
     );
 }
+
+/// RFC 9051 section 9: a `literal8`, which may hold NUL, is no `astring`. Only `APPEND` takes one, with the
+/// `BINARY` extension.
+#[test]
+fn a_literal8_is_refused_outside_append() {
+    let mut server = in_state(State::NotAuthenticated);
+    assert!(feed(&mut server, "a LOGIN admin ~{3+}\r\na\0b\r\n").is_empty());
+    assert!(sent(&mut server).starts_with("a BAD "));
+    assert!(feed(&mut server, "b ID (\"name\" ~{3+}\r\na\0b)\r\n").is_empty());
+    assert!(sent(&mut server).starts_with("b BAD "));
+    let mut server = in_state(State::Authenticated);
+    assert!(feed(&mut server, "c SELECT ~{3+}\r\na\0b\r\n").is_empty());
+    assert!(sent(&mut server).starts_with("c BAD "));
+    assert_eq!(
+        command(&mut server, "d APPEND x ~{3+}\r\na\0b\r\n"),
+        ("APPEND".into(), 2)
+    );
+}

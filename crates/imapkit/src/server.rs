@@ -204,6 +204,15 @@ fn words(line: &[u8]) -> (Option<String>, String) {
     (tag, name)
 }
 
+/// Whether a `~{n}` literal is among the values. Their nesting was bounded when they were read.
+fn holds_literal8(values: &[Value]) -> bool {
+    values.iter().any(|value| match value {
+        Value::Literal { binary, .. } => *binary,
+        Value::List(list) => holds_literal8(list),
+        _ => false,
+    })
+}
+
 fn atom_argument(value: Option<&Value>) -> Option<String> {
     match value {
         Some(Value::Atom(a)) => Some(String::from_utf8_lossy(a).to_ascii_uppercase()),
@@ -535,6 +544,10 @@ impl Server {
     /// What can only be judged once the arguments are there.
     fn arguments_allowed(&self, command: &CommandLine) -> Result<(), Refusal> {
         let first = atom_argument(command.arguments.first());
+        // It may hold NUL, which no other argument can (RFC 9051 section 9).
+        if command.name != "APPEND" && holds_literal8(&command.arguments) {
+            return Err(bad("literal8 not allowed here"));
+        }
         match command.name.as_str() {
             "CAPABILITY" | "NOOP" | "LOGOUT" | "STARTTLS" | "IDLE" | "CHECK" | "CLOSE"
             | "UNSELECT" | "EXPUNGE" | "NAMESPACE"
