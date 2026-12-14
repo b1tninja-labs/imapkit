@@ -567,6 +567,7 @@ fn data(c: &mut Cursor<'_>) -> Result<Data, Error> {
 }
 
 fn fetch(c: &mut Cursor<'_>, sequence: u32) -> Result<Data, Error> {
+    c.sections = true;
     let mut parts = list_of(next_value(c)?)?.into_iter();
     let mut items = Vec::new();
     while let Some(name) = parts.next() {

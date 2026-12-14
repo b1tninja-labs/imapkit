@@ -6,7 +6,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 
 | Milestone | Content | Rows ok | Rows open |
 |---|---|---|---|
-| M1 | Wire grammar and client session | 53 | 0 |
+| M1 | Wire grammar and client session | 54 | 0 |
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 6 | 0 |
@@ -33,6 +33,7 @@ Frame, parse and write the protocol; drive a session from greeting to SELECT and
 | [ok] | `imap.frame.no-prealloc`: An announced literal length allocates nothing until octets arrive. | RFC 9051 §4.3 | `crates/imapkit/tests/hostile.rs::an_announced_literal_is_not_allocated_up_front` |
 | [ok] | `imap.tree.limits`: List nesting and the number of values are limited, without recursion in the reader. | RFC 9051 §4.4 | `crates/imapkit/tests/response.rs::nesting_and_value_counts_are_bounded` |
 | [ok] | `imap.tree.malformed`: Responses outside the grammar are refused. | RFC 9051 §9 | `crates/imapkit/tests/response.rs::malformed_responses_are_refused` |
+| [ok] | `imap.tree.sections`: `[` opens a section only in a `FETCH` item, so a mailbox may be named `body[`. | RFC 9051 §9 | `crates/imapkit/tests/response.rs::a_name_that_looks_like_a_section_is_an_ordinary_atom` |
 | [ok] | `imap.hostile.garbage`: No input makes a framer, a parser or the client panic. | RFC 9051 §9 | `crates/imapkit/tests/hostile.rs::garbage_never_panics` |
 | [ok] | `imap.response.status`: OK, NO, BAD and BYE are read with their response codes, UID sets included. | RFC 9051 §7.1 | `crates/imapkit/tests/response.rs::status_responses_and_codes` |
 | [ok] | `imap.response.lenient`: Empty status text is accepted and a malformed known code is not believed. | RFC 9051 §7.1 | `crates/imapkit/tests/response.rs::status_text_may_be_empty_and_a_broken_code_is_not_believed` |

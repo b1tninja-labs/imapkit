@@ -742,3 +742,39 @@ fn idle_and_enable_are_announced_without_being_asked_for() {
         "* CAPABILITY IMAP4rev2 IMAP4rev1 IDLE ENABLE\r\na OK CAPABILITY completed\r\n"
     );
 }
+
+/// RFC 9051 section 9: `[` opens a section only in a `FETCH` item. A mailbox may be named `body[`.
+#[test]
+fn a_mailbox_named_like_a_section_is_an_ordinary_argument() {
+    let mut server = in_state(State::Authenticated);
+    assert_eq!(
+        command(&mut server, "a SELECT body[\r\n"),
+        ("SELECT".into(), 1)
+    );
+    server.complete(Status::No, None, "no").unwrap();
+    assert_eq!(
+        command(&mut server, "b RENAME BINARY[ new]\r\n"),
+        ("RENAME".into(), 2)
+    );
+    server.complete(Status::No, None, "no").unwrap();
+    command(&mut server, "c SELECT INBOX\r\n");
+    ok(&mut server);
+    assert_eq!(
+        command(&mut server, "d COPY 1 binary.peek[\r\n"),
+        ("COPY".into(), 2)
+    );
+    ok(&mut server);
+    assert_eq!(
+        command(&mut server, "e UID MOVE 1 body[\r\n"),
+        ("UID".into(), 3)
+    );
+    ok(&mut server);
+    for (line, arguments) in [
+        ("f FETCH 1 BODY[HEADER.FIELDS (DATE FROM)]", 2),
+        ("g fetch 1 (FLAGS BODY.PEEK[HEADER.FIELDS (DATE)]<0.9>)", 2),
+        ("h UID fetch 1 BINARY.SIZE[1]", 3),
+    ] {
+        assert_eq!(command(&mut server, &format!("{line}\r\n")).1, arguments);
+        ok(&mut server);
+    }
+}

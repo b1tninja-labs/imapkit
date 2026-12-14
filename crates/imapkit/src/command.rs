@@ -339,7 +339,18 @@ impl CommandLine {
             return Err(Error::Syntax("bad command name"));
         }
         let name = String::from_utf8_lossy(name).to_ascii_uppercase();
-        let arguments = cursor.rest()?;
+        // Only `FETCH` and `UID FETCH` name items with sections; anywhere else `body[` is a mailbox.
+        cursor.sections = name == "FETCH";
+        let mut arguments = Vec::new();
+        while cursor.more()? {
+            arguments.push(cursor.value()?);
+            if name == "UID" && arguments.len() == 1 {
+                cursor.sections = matches!(
+                    arguments.first(),
+                    Some(Value::Atom(a)) if a.eq_ignore_ascii_case(b"FETCH")
+                );
+            }
+        }
         cursor.finish()?;
         Ok(Self {
             tag: String::from_utf8_lossy(tag).into_owned(),

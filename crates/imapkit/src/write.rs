@@ -172,20 +172,21 @@ fn astring(out: &mut Vec<u8>, s: &[u8]) -> Written {
     }
 }
 
-/// Octets that a reader takes as exactly one atom, such as `\Seen` or `BODY[HEADER.FIELDS (DATE)]<0>`.
-fn raw_atom(out: &mut Vec<u8>, a: &[u8]) -> Written {
+/// Octets that a reader takes as exactly one atom, such as `\Seen` or, with `item` where a `FETCH` response's
+/// items stand, `BODY[HEADER.FIELDS (DATE)]<0>`.
+fn raw_atom(out: &mut Vec<u8>, a: &[u8], item: bool) -> Written {
     no_line_break(a)?;
     let frame = Frame::of_line(a.to_vec());
     let limits = Limits::default();
     let mut cursor = Cursor::new(&frame, 0, false, &limits);
-    require(cursor.atom().is_ok() && cursor.at_end())?;
+    require(cursor.word(item).is_ok() && cursor.at_end())?;
     out.extend_from_slice(a);
     Ok(())
 }
 
 fn value(out: &mut Vec<u8>, v: &Value, depth: usize) -> Written {
     match v {
-        Value::Atom(a) => raw_atom(out, a),
+        Value::Atom(a) => raw_atom(out, a, false),
         Value::Quoted(s) => string(out, s),
         Value::Literal { data, binary } => {
             if !binary && data.contains(&0) {
@@ -512,7 +513,7 @@ fn write_data(out: &mut Vec<u8>, data: &Data) -> Written {
                 if i > 0 {
                     out.push(b' ');
                 }
-                raw_atom(out, &item.name)?;
+                raw_atom(out, &item.name, true)?;
                 out.push(b' ');
                 if item.name.eq_ignore_ascii_case(b"ENVELOPE") {
                     envelope(out, &item.value, 1)?;
@@ -520,6 +521,8 @@ fn write_data(out: &mut Vec<u8>, data: &Data) -> Written {
                     || item.name.eq_ignore_ascii_case(b"BODYSTRUCTURE")
                 {
                     body(out, &item.value, 1)?;
+                } else if let Value::Atom(a) = &item.value {
+                    raw_atom(out, a, true)?;
                 } else {
                     value(out, &item.value, 1)?;
                 }

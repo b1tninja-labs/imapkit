@@ -131,6 +131,8 @@ pub(crate) struct Cursor<'a> {
     strict: bool,
     limits: &'a Limits,
     nodes: usize,
+    /// Whether the values being read are `FETCH` items, whose names may carry a `[...]` section.
+    pub(crate) sections: bool,
 }
 
 impl<'a> Cursor<'a> {
@@ -142,6 +144,7 @@ impl<'a> Cursor<'a> {
             strict,
             limits,
             nodes: 0,
+            sections: false,
         }
     }
 
@@ -197,14 +200,19 @@ impl<'a> Cursor<'a> {
     }
 
     pub(crate) fn atom(&mut self) -> Result<&'a [u8], Error> {
+        self.word(false)
+    }
+
+    /// An atom, or with `item` a `FETCH` item name, whose `[...]` section belongs to it.
+    pub(crate) fn word(&mut self, item: bool) -> Result<&'a [u8], Error> {
         let text = self.text();
         let start = self.pos;
         while let Some(b) = self.peek() {
             match b {
                 b' ' | b'(' | b')' | b'"' | b'{' | 0..=0x1f | 0x7f => break,
                 0x80.. if self.strict => return Err(Error::Syntax("8-bit octet in an atom")),
-                // `[` is an `ATOM-CHAR` too: only after these names does it open a section.
-                b'[' if names_a_section(text.get(start..self.pos).unwrap_or(&[])) => {
+                // `[` is an `ATOM-CHAR` too: only in an item, after these names, does it open a section.
+                b'[' if item && names_a_section(text.get(start..self.pos).unwrap_or(&[])) => {
                     self.section()?;
                 }
                 _ => self.pos += 1,
@@ -301,7 +309,11 @@ impl<'a> Cursor<'a> {
                     self.pos += 1;
                     Value::Quoted(self.quoted()?)
                 }
-                Some(_) => Value::Atom(self.atom()?.to_vec()),
+                // An item stands alone or directly in the one list of items.
+                Some(_) => {
+                    let item = self.sections && stack.len() <= 1;
+                    Value::Atom(self.word(item)?.to_vec())
+                }
                 None => self.literal()?,
             };
             loop {

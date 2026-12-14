@@ -794,6 +794,29 @@ fn addresses_and_body_parts_are_written_without_spaces_between_them() {
     assert_eq!(String::from_utf8(written).unwrap(), format!("{wire}\r\n"));
 }
 
+/// RFC 9051 section 9: `[` opens a section only in a `FETCH` item name; a mailbox or a keyword may hold it.
+#[test]
+fn a_name_that_looks_like_a_section_is_an_ordinary_atom() {
+    let Data::List(list) = data("* LIST () \"/\" body[") else {
+        panic!();
+    };
+    assert_eq!(list.name, b"body[");
+    let Data::MailboxStatus(status) = data("* STATUS BINARY[ (MESSAGES 1)") else {
+        panic!();
+    };
+    assert_eq!(
+        (&status.name[..], status.messages),
+        (&b"BINARY["[..], Some(1))
+    );
+    let Data::Fetch { items, .. } =
+        data("* 1 FETCH (FLAGS (body[ x) BODY[HEADER.FIELDS (DATE)] NIL)")
+    else {
+        panic!();
+    };
+    assert_eq!(items[0].value.as_list().unwrap().len(), 2);
+    assert_eq!(items[1].name, b"BODY[HEADER.FIELDS (DATE)]");
+}
+
 /// RFC 9051 section 9, `search-return-data`: `ALL` takes a `sequence-set`, which is never a string. A string
 /// could be as long as a literal may be, and its ranges would be built before any limit on them applied.
 #[test]
