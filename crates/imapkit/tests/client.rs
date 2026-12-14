@@ -2308,3 +2308,45 @@ fn after_compress_the_driver_compresses_and_no_command_crosses() {
         ClientError::Protocol(_)
     ));
 }
+
+/// RFC 9051 section 2.2.1: a client sends a command whole, so a server cannot have carried out one whose rest is
+/// still here. RFC 4959 section 3: without `SASL-IR` the credential waits for the empty challenge.
+#[test]
+fn an_ok_before_the_command_is_sent_whole_is_refused() {
+    let early = |mut c: Client| {
+        let e = fails(&mut c, "A1 OK done\r\n");
+        assert!(matches!(e, ClientError::Protocol(_)), "{e:?}");
+        assert_ne!(c.state(), State::Authenticated);
+        assert_eq!(sent(&mut c), "");
+    };
+    // A literal that was announced and not asked for.
+    let mut c = tls("IMAP4rev1");
+    c.login(b"user", "p\u{e4}ss".as_bytes()).unwrap();
+    assert_eq!(sent(&mut c), "A1 LOGIN user {5}\r\n");
+    early(c);
+    // An initial response held back, by a mechanism and by hand.
+    let mut c = tls("IMAP4rev1 AUTH=PLAIN");
+    c.authenticate_sasl(PlainClient::new("", "user", "pencil").unwrap())
+        .unwrap();
+    assert_eq!(sent(&mut c), "A1 AUTHENTICATE PLAIN\r\n");
+    early(c);
+    let mut c = tls("IMAP4rev1 AUTH=PLAIN");
+    c.authenticate("PLAIN", Some(PLAIN)).unwrap();
+    sent(&mut c);
+    early(c);
+    // A challenge the caller has not answered.
+    let mut c = tls("IMAP4rev1");
+    c.authenticate("PLAIN", None).unwrap();
+    sent(&mut c);
+    assert_eq!(feed(&mut c, "+ \r\n"), [Event::Challenge(Vec::new())]);
+    early(c);
+    // A refusal at any of these points is an ordinary completion.
+    for status in ["NO", "BAD"] {
+        let mut c = tls("IMAP4rev1 AUTH=PLAIN");
+        c.authenticate_sasl(PlainClient::new("", "user", "pencil").unwrap())
+            .unwrap();
+        let events = feed(&mut c, &format!("A1 {status} no\r\n"));
+        assert_eq!(completed(&events).0, CommandKind::Authenticate);
+        assert_eq!(c.state(), State::NotAuthenticated);
+    }
+}

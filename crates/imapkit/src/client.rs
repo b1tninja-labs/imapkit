@@ -918,6 +918,17 @@ impl Client {
                 "APPEND ended before its message was sent",
             ));
         }
+        // RFC 9051 section 2.2.1: a command is sent whole before it can be carried out. An `OK` while a
+        // literal, a held initial response or the answer to a challenge is still here is for something that
+        // never left.
+        let unsent = !p.chunks.is_empty()
+            || p.initial.is_some()
+            || (p.kind == CommandKind::Authenticate && p.turn == Turn::Caller);
+        if ok && unsent {
+            return Err(ClientError::Protocol(
+                "OK before the command was sent whole",
+            ));
+        }
         let mut capabilities_seen = p.capabilities_seen;
         if let Some(Code::Capability(c)) = &line.code {
             self.capabilities = Some(c.clone());

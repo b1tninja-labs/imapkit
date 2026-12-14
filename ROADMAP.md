@@ -6,7 +6,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 
 | Milestone | Content | Rows ok | Rows open |
 |---|---|---|---|
-| M1 | Wire grammar and client session | 50 | 0 |
+| M1 | Wire grammar and client session | 51 | 0 |
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 4 | 0 |
@@ -57,6 +57,7 @@ Frame, parse and write the protocol; drive a session from greeting to SELECT and
 | [ok] | `imap.client.bye`: No completion after BYE brings the session back. | RFC 9051 §7.1.5 | `crates/imapkit/tests/client.rs::a_completion_after_bye_does_not_revive_the_session` |
 | [ok] | `imap.client.literal-wait`: The client sends a synchronizing literal only after the continuation request. | RFC 9051 §4.3 | `crates/imapkit/tests/client.rs::a_synchronizing_literal_waits_for_the_server` |
 | [ok] | `imap.client.literal-refused`: A literal the server rejects before the continuation is never sent. | RFC 9051 §2.2.1 | `crates/imapkit/tests/client.rs::a_refused_literal_is_never_sent` |
+| [ok] | `imap.client.sent-whole`: An `OK` for a command that was not sent whole ends the session. | RFC 9051 §2.2.1 | `crates/imapkit/tests/client.rs::an_ok_before_the_command_is_sent_whole_is_refused` |
 | [ok] | `imap.client.literal-nonsync`: The client skips the wait only for LITERAL+, LITERAL- or a rev2-only server. | RFC 9051 §4.3 | `crates/imapkit/tests/client.rs::literal_minus_and_rev2_skip_the_wait` |
 | [ok] | `imap.tls.starttls`: After STARTTLS the client discards capabilities and asks again. | RFC 9051 §6.2.1 | `crates/imapkit/tests/client.rs::starttls_discards_what_clear_text_said` |
 | [ok] | `imap.tls.injection`: Clear text that follows the accepting reply ends the session. | RFC 9051 §6.2.1 | `crates/imapkit/tests/client.rs::clear_text_after_starttls_ends_the_session` |
