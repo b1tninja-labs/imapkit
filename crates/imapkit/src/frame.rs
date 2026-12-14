@@ -459,7 +459,10 @@ enum Fill {
 
 /// The message sequence number of a line that starts `* n FETCH `.
 fn fetch_sequence(line: &[u8]) -> Option<u32> {
-    let mut words = line.strip_prefix(b"* ")?.split(|&b| b == b' ');
+    // `* 4294967295 FETCH ` fits well within this. The line is read again for each of its literals, so the
+    // peer's length may not set the cost.
+    let head = line.get(..line.len().min(32))?;
+    let mut words = head.strip_prefix(b"* ")?.split(|&b| b == b' ');
     let sequence = u32::try_from(number(words.next()?)?).ok()?;
     words
         .next()?

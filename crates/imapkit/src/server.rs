@@ -172,6 +172,8 @@ pub struct Server {
     tls_pending: bool,
     state: State,
     phase: Phase,
+    /// A continuation request was sent for the command being read.
+    continuing: bool,
 }
 
 impl fmt::Debug for Server {
@@ -254,6 +256,7 @@ impl Server {
             tls_pending: false,
             state,
             phase: Phase::Ready,
+            continuing: false,
         };
         let status = if server.config.preauth {
             Status::PreAuth
@@ -468,6 +471,7 @@ impl Server {
     fn framed(&mut self, event: FrameEvent) -> Result<Option<ServerEvent>, ServerError> {
         match event {
             FrameEvent::Frame(frame) => {
+                self.continuing = false;
                 if let Ok(command) = CommandLine::parse(&frame, &self.limits) {
                     return self.command(command);
                 }
@@ -477,10 +481,19 @@ impl Server {
             }
             // Refusing now keeps the client from sending what would only be thrown away, a password
             // included.
+            // The first line and the state are the same for every further literal of the command, and reading
+            // them again would cost that line each time.
+            FrameEvent::Continue if self.continuing => {
+                self.continuation(b"Ready")?;
+                Ok(None)
+            }
             FrameEvent::Continue => {
                 let (tag, name) = words(self.framer.first_line());
                 match self.allowed(&name) {
-                    Ok(()) if tag.is_some() => self.continuation(b"Ready")?,
+                    Ok(()) if tag.is_some() => {
+                        self.continuation(b"Ready")?;
+                        self.continuing = true;
+                    }
                     Ok(()) => {
                         self.framer.abandon();
                         self.refuse(None, bad("bad tag"))?;
@@ -493,6 +506,7 @@ impl Server {
                 Ok(None)
             }
             FrameEvent::Refused { line } => {
+                self.continuing = false;
                 let (tag, _) = words(&line);
                 self.refuse(tag.as_deref(), bad("literal too large"))?;
                 Ok(None)

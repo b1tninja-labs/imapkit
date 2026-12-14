@@ -681,3 +681,23 @@ fn a_literal8_is_refused_outside_append() {
         ("APPEND".into(), 2)
     );
 }
+
+/// Each announced literal costs the same, however long the command's first line is.
+#[test]
+fn many_literals_behind_a_long_first_line_are_read_promptly() {
+    let mut server = in_state(State::Authenticated);
+    let tag = "t".repeat(500_000);
+    let mut client = format!("{tag} APPEND x (");
+    client.push_str(&"{0}\r\n ".repeat(20_000));
+    client.push_str("{0}\r\n)\r\n");
+    server.receive(client.as_bytes()).unwrap();
+    let started = std::time::Instant::now();
+    let got = events(&mut server);
+    assert!(matches!(&got[..], [ServerEvent::Command(c)] if c.tag == tag));
+    assert_eq!(sent(&mut server), "+ Ready\r\n".repeat(20_001));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+}

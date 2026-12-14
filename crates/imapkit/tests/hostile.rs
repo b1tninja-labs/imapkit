@@ -237,3 +237,20 @@ fn garbage_attributes_never_panic() {
     // Some of it is well formed, so the sweep reaches the success paths too.
     assert!(typed > 100, "{typed}");
 }
+
+/// The same for a reader that streams body sections: a long sequence number is not reread for each literal.
+#[test]
+fn a_long_sequence_number_does_not_slow_each_streamed_literal() {
+    let mut input = format!("* {}1 FETCH (", "0".repeat(200_000)).into_bytes();
+    input.extend_from_slice("BODY[] {1}\r\nx ".repeat(5_000).as_bytes());
+    input.extend_from_slice(b"UID 1)\r\n");
+    let mut framer = Framer::responses(Limits::default()).stream_sections_over(0);
+    framer.push(&input);
+    let started = std::time::Instant::now();
+    while framer.next_event().unwrap().is_some() {}
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
