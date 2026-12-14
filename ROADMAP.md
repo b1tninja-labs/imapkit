@@ -6,7 +6,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 
 | Milestone | Content | Rows ok | Rows open |
 |---|---|---|---|
-| M1 | Wire grammar and client session | 52 | 0 |
+| M1 | Wire grammar and client session | 53 | 0 |
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 6 | 0 |
@@ -51,6 +51,7 @@ Frame, parse and write the protocol; drive a session from greeting to SELECT and
 | [ok] | `imap.command.roundtrip`: Written strings are read back as the same octets. | RFC 9051 §4.3 | `crates/imapkit/tests/command.rs::what_is_written_reads_back_as_the_same_values` |
 | [ok] | `imap.command.strict`: A server's command reader holds spacing and atoms to the grammar. | RFC 9051 §2.2.2 | `crates/imapkit/tests/command.rs::a_server_holds_commands_to_the_grammar` |
 | [ok] | `imap.secret.debug`: No Debug output shows a credential. | RFC 9051 §11.7 | `crates/imapkit/tests/frame.rs::frame_debug_shows_no_content` |
+| [ok] | `imap.secret.arguments`: No `Debug` output of a command line or of a value shows an argument. | RFC 9051 §11.7 | `crates/imapkit/tests/command.rs::printing_the_arguments_of_a_command_line_shows_no_secret` |
 | [ok] | `imap.client.session`: A client goes from greeting through CAPABILITY, LOGIN and SELECT to LOGOUT on an RFC transcript. | RFC 3501 §8 | `crates/imapkit/tests/client.rs::login_select_logout_as_in_rfc_3501_section_8` |
 | [ok] | `imap.client.incremental`: A session fed one octet at a time reports the same events, literal included. | RFC 9051 §8 | `crates/imapkit/tests/client.rs::a_transcript_fed_one_octet_at_a_time` |
 | [ok] | `imap.client.greeting`: The first response must be an OK, PREAUTH or BYE greeting. | RFC 9051 §7.1 | `crates/imapkit/tests/client.rs::greetings` |

@@ -1,6 +1,7 @@
 //! The generic data tree: atoms, strings and parenthesized lists (RFC 9051 section 4).
 
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::error::{Error, Oversize};
 use crate::frame::{Frame, Limits};
@@ -9,7 +10,10 @@ use crate::frame::{Frame, Limits};
 ///
 /// Numbers and `NIL` arrive as atoms, because which of them is meant depends on the position: a mailbox named
 /// `NIL` is a mailbox (RFC 9051 section 4.5). Ask with the accessor that matches the grammar.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// `Debug` shows which kind each value is and none of its content: an argument of `LOGIN` is a password. Read the
+/// content with the accessors.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Value {
     /// An unquoted word, such as `FLAGS`, `\Seen`, `42` or `BODY[HEADER.FIELDS (DATE)]<0>`.
     Atom(Vec<u8>),
@@ -31,6 +35,25 @@ pub enum Value {
     },
     /// A parenthesized list.
     List(Vec<Value>),
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Atom(_) => f.write_str("Atom(..)"),
+            Self::Quoted(_) => f.write_str("Quoted(..)"),
+            Self::Literal { binary, .. } => f
+                .debug_struct("Literal")
+                .field("binary", binary)
+                .finish_non_exhaustive(),
+            Self::Streamed { len, binary } => f
+                .debug_struct("Streamed")
+                .field("len", len)
+                .field("binary", binary)
+                .finish(),
+            Self::List(list) => f.debug_tuple("List").field(list).finish(),
+        }
+    }
 }
 
 impl Value {

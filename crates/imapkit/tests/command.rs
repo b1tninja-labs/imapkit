@@ -214,3 +214,26 @@ fn a_server_holds_commands_to_the_grammar() {
         assert!(read(bad).is_err(), "{:?}", String::from_utf8_lossy(bad));
     }
 }
+
+/// No credential in `Debug` output, however the arguments of a command line are reached. A `Vec<u8>` prints as
+/// numbers, so those are looked for too.
+#[test]
+fn printing_the_arguments_of_a_command_line_shows_no_secret() {
+    let line = read(b"a LOGIN hunter2 \"hunter2\" (hunter2 {7+}\r\nhunter2)\r\n").unwrap();
+    let shown = format!(
+        "{line:?} {line:#?} {:?} {:#?} {:?} {:?}",
+        line.arguments,
+        line.arguments,
+        line.arguments.first(),
+        &line.arguments[1..],
+    );
+    assert!(!shown.contains("hunter"), "{shown}");
+    let digits: String = shown.split_whitespace().collect();
+    assert!(!digits.contains("104,117,110"), "{shown}");
+    // The shape is still there, and so is the content for whoever asks for it.
+    assert!(
+        shown.contains("Quoted(..)") && shown.contains("List(["),
+        "{shown}"
+    );
+    assert_eq!(line.arguments[0].as_astring(), Some(&b"hunter2"[..]));
+}

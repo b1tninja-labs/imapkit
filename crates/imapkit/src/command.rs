@@ -304,7 +304,8 @@ pub struct CommandLine {
     pub tag: String,
     /// The command name, upper-cased. For `UID FETCH` this is `UID` and `FETCH` is the first argument.
     pub name: String,
-    /// The arguments as a generic tree.
+    /// The arguments as a generic tree. A password may be among them: the `Debug` of a [`Value`] shows none of
+    /// its content.
     pub arguments: Vec<Value>,
 }
 

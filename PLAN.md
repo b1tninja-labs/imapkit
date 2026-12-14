@@ -56,6 +56,8 @@ server advertising both until `ENABLE`. See [docs/rfc-map.md](docs/rfc-map.md).
 - It does not track what `ENABLE` turned on or what a mailbox holds: UTF-8 in responses, modified UTF-7 names for
   a rev1 client, `EXISTS` counts and mod-sequences are the application's. It does enforce when `EXPUNGE` may go.
 - A non-synchronizing literal over a limit ends the session, its octets being on the way already.
+- `LITERAL+` is announced only when `Limits::non_sync_literal` is at least `Limits::literal`.
+- The `Debug` of a `Value` shows no content, in responses as in commands.
 
 ## Not in scope
 
