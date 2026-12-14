@@ -756,3 +756,23 @@ fn nothing_outside_the_grammar_is_written() {
         assert_eq!(got, Err(error), "{d:?}");
     }
 }
+
+/// RFC 9051 section 9: `[` is an `ATOM-CHAR`. It opens a section only in the item names of `FETCH`.
+#[test]
+fn an_opening_bracket_in_an_ordinary_atom_is_an_atom_character() {
+    let Data::List(list) = data("* LIST () \"/\" a[b") else {
+        panic!("not a LIST");
+    };
+    assert_eq!(list.name, b"a[b");
+    assert_eq!(data("* FLAGS (a[ b)"), Data::Flags(strings(&["a[", "b"])));
+    let Data::MailboxStatus(status) = data("* STATUS x[ (MESSAGES 1)") else {
+        panic!("not a STATUS");
+    };
+    assert_eq!((status.name, status.messages), (b"x[".to_vec(), Some(1)));
+    // A section, which may hold spaces, is still one item name.
+    let Data::Fetch { items, .. } = data("* 1 FETCH (body[HEADER.FIELDS (DATE FROM)]<0> NIL)")
+    else {
+        panic!("not a FETCH");
+    };
+    assert_eq!(items[0].name, b"body[HEADER.FIELDS (DATE FROM)]<0>");
+}

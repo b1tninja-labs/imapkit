@@ -650,3 +650,16 @@ fn garbage_from_a_client_neither_panics_nor_runs_out_of_bounds() {
     // The garbage gets past the parser often enough to mean something.
     assert!(delivered > 300, "{delivered}");
 }
+
+/// RFC 9051 section 9: `[` is an `ATOM-CHAR` in an `astring`, so it may not join two arguments into one.
+#[test]
+fn a_bracket_in_a_mailbox_name_neither_fails_nor_joins_arguments() {
+    let mut server = in_state(State::Authenticated);
+    let (name, arguments) = command(&mut server, "a SELECT a[\r\n");
+    assert_eq!((name.as_str(), arguments), ("SELECT", 1));
+    server.complete(Status::No, None, "no").unwrap();
+    assert_eq!(
+        command(&mut server, "b RENAME old[ new]\r\n"),
+        ("RENAME".into(), 2)
+    );
+}

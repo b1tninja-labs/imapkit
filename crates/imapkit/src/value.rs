@@ -78,6 +78,13 @@ impl Value {
     }
 }
 
+/// The `FETCH` item names that a section follows (RFC 9051 section 9, `fetch-att` and `msg-att-static`).
+fn names_a_section(name: &[u8]) -> bool {
+    ["BODY", "BODY.PEEK", "BINARY", "BINARY.PEEK", "BINARY.SIZE"]
+        .iter()
+        .any(|n| name.eq_ignore_ascii_case(n.as_bytes()))
+}
+
 /// Decimal digits and nothing else, without overflow.
 pub(crate) fn number(text: &[u8]) -> Option<u64> {
     if text.is_empty() {
@@ -173,7 +180,10 @@ impl<'a> Cursor<'a> {
             match b {
                 b' ' | b'(' | b')' | b'"' | b'{' | 0..=0x1f | 0x7f => break,
                 0x80.. if self.strict => return Err(Error::Syntax("8-bit octet in an atom")),
-                b'[' => self.section()?,
+                // `[` is an `ATOM-CHAR` too: only after these names does it open a section.
+                b'[' if names_a_section(text.get(start..self.pos).unwrap_or(&[])) => {
+                    self.section()?
+                }
                 _ => self.pos += 1,
             }
         }
