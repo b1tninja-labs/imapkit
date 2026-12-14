@@ -783,39 +783,59 @@ fn search(c: &mut Cursor<'_>) -> Result<Data, Error> {
 
 fn esearch(c: &mut Cursor<'_>) -> Result<Esearch, Error> {
     let mut out = Esearch::default();
-    let mut values = c.rest()?.into_iter().peekable();
-    if let Some(Value::List(correlator)) = values.peek() {
-        match correlator.as_slice() {
-            [Value::Atom(k), tag] if k.eq_ignore_ascii_case(b"TAG") => {
-                out.tag = tag.as_astring().map(<[u8]>::to_vec);
+    let mut more = c.more()?;
+    // Nothing but the correlator is a list here, and every return item name is an atom.
+    let mut key = None;
+    if more {
+        match c.value()? {
+            Value::List(correlator) => {
+                match correlator.as_slice() {
+                    [Value::Atom(k), tag] if k.eq_ignore_ascii_case(b"TAG") => {
+                        out.tag = tag.as_astring().map(<[u8]>::to_vec);
+                    }
+                    _ => return Err(Error::Syntax("bad search correlator")),
+                }
+                more = c.more()?;
             }
-            _ => return Err(Error::Syntax("bad search correlator")),
+            first => key = Some(first),
         }
-        values.next();
     }
-    while let Some(v) = values.next() {
-        let Value::Atom(key) = v else {
+    while more {
+        let item = match key.take() {
+            Some(first) => first,
+            None => c.value()?,
+        };
+        let Value::Atom(name) = item else {
             return Err(Error::Syntax("expected a search return item"));
         };
-        let key = lossy(&key).to_ascii_uppercase();
-        if key == "UID" {
+        let name = lossy(&name).to_ascii_uppercase();
+        if name == "UID" {
             out.uid = true;
+            more = c.more()?;
             continue;
         }
-        let value = values
-            .next()
-            .ok_or(Error::Syntax("search return item without a value"))?;
+        if !c.more()? {
+            return Err(Error::Syntax("search return item without a value"));
+        }
+        if name == "ALL" {
+            // A `sequence-set` is never a string. Refusing one here, before it is copied, leaves the set bounded
+            // by the line limit.
+            out.all = Some(lossy(c.atom()?));
+            more = c.more()?;
+            continue;
+        }
+        let value = c.value()?;
+        more = c.more()?;
         let count = || {
             value
                 .as_number()
                 .and_then(|n| u32::try_from(n).ok())
                 .ok_or(Error::Syntax("expected a number"))
         };
-        match key.as_str() {
+        match name.as_str() {
             "MIN" => out.min = Some(count()?),
             "MAX" => out.max = Some(count()?),
             "COUNT" => out.count = Some(count()?),
-            "ALL" => out.all = value.as_astring().map(lossy),
             "MODSEQ" => {
                 out.modseq = Some(
                     value
@@ -823,7 +843,7 @@ fn esearch(c: &mut Cursor<'_>) -> Result<Esearch, Error> {
                         .ok_or(Error::Syntax("expected a number"))?,
                 );
             }
-            _ => out.other.push((key, value)),
+            _ => out.other.push((name, value)),
         }
     }
     Ok(out)

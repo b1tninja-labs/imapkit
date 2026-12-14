@@ -6,7 +6,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 
 | Milestone | Content | Rows ok | Rows open |
 |---|---|---|---|
-| M1 | Wire grammar and client session | 51 | 0 |
+| M1 | Wire grammar and client session | 52 | 0 |
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 6 | 0 |
@@ -39,6 +39,7 @@ Frame, parse and write the protocol; drive a session from greeting to SELECT and
 | [ok] | `imap.response.mailbox-size`: CAPABILITY, FLAGS, EXISTS, EXPUNGE and the rev1 RECENT are typed. | RFC 9051 §7.4 | `crates/imapkit/tests/response.rs::capability_flags_and_counts` |
 | [ok] | `imap.response.list`: LIST and LSUB give attributes, delimiter, name and unread extended data; NIL as a name is a name. | RFC 9051 §7.3.1 | `crates/imapkit/tests/response.rs::list_responses` |
 | [ok] | `imap.response.search`: ESEARCH and the rev1 SEARCH are typed, with the MODSEQ suffix. | RFC 9051 §7.3.4 | `crates/imapkit/tests/response.rs::search_and_esearch` |
+| [ok] | `imap.response.esearch-all`: `ESEARCH` `ALL` is read only as a `sequence-set`, never as a string. | RFC 9051 §9 | `crates/imapkit/tests/response.rs::esearch_all_is_a_sequence_set_and_never_a_string` |
 | [ok] | `imap.response.fetch`: FETCH is read as named values, the section being part of the name. | RFC 9051 §7.5.2 | `crates/imapkit/tests/response.rs::fetch_is_a_tree` |
 | [ok] | `imap.response.abutting`: Adjacent lists without a space are read, as in addresses and multipart bodies. | RFC 9051 §9 | `crates/imapkit/tests/response.rs::envelope_and_bodystructure_lists_may_abut` |
 | [ok] | `imap.response.unknown`: Unknown untagged data is kept as a tree, and a continuation request is read. | RFC 9051 §7.6 | `crates/imapkit/tests/response.rs::unknown_data_is_kept_and_continuations_are_read` |

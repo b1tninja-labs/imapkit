@@ -793,3 +793,16 @@ fn addresses_and_body_parts_are_written_without_spaces_between_them() {
     let written = Response::Untagged(data(wire)).encode().unwrap();
     assert_eq!(String::from_utf8(written).unwrap(), format!("{wire}\r\n"));
 }
+
+/// RFC 9051 section 9, `search-return-data`: `ALL` takes a `sequence-set`, which is never a string. A string
+/// could be as long as a literal may be, and its ranges would be built before any limit on them applied.
+#[test]
+fn esearch_all_is_a_sequence_set_and_never_a_string() {
+    for line in [
+        "* ESEARCH ALL {3}\r\n1:4",
+        "* ESEARCH (TAG \"A1\") UID ALL \"1:4\"",
+        "* ESEARCH ALL (1)",
+    ] {
+        assert!(matches!(refused(line), Error::Syntax(_)), "{line}");
+    }
+}
