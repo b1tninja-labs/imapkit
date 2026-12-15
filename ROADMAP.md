@@ -2,7 +2,7 @@
 
 The obligation matrix. A row is `[ok]` only when its test exists and runs; an `[open]` row has an ignored stub
 in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two against each other. Recorded
-2026-12-12; M3 and M4 built 2026-12-13.
+2026-12-12; M3 and M4 built 2026-12-13; M5 built 2026-12-14.
 
 | Milestone | Content | Rows ok | Rows open |
 |---|---|---|---|
@@ -10,6 +10,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 6 | 0 |
+| M5 | A server host: `imapkit-server` | 21 | 0 |
 
 ## Order across the mail family
 
@@ -130,6 +131,35 @@ The same grammar from the other end.
 | [ok] | `imap.server.capabilities`: A server does not announce `LITERAL+` or `COMPRESS=DEFLATE` when it cannot honour them. | RFC 7888 §5 | `crates/imapkit/tests/server.rs::what_the_server_cannot_honour_is_not_announced` |
 | [ok] | `imap.server.rev1-names`: A server announces `IDLE` and `ENABLE`, which a rev1 client looks for. | RFC 2177 §3 | `crates/imapkit/tests/server.rs::idle_and_enable_are_announced_without_being_asked_for` |
 
+## M5: A server host
+
+`crates/imapkit-server` runs the M4 state machine over sockets, with accounts from `mxkit_host::Identity` and mail
+from `mxkit_host::MailStore` (the store smtpkit delivers into). One mailbox, INBOX.
+
+| Status | Obligation | Anchor | Test |
+|---|---|---|---|
+| [ok] | `imap.host.tls-first`: The server announces no password mechanism and refuses LOGIN and AUTHENTICATE until TLS is in place. | RFC 8314 §3.2 | `crates/imapkit-server/tests/server.rs::a_clear_connection_offers_starttls_and_no_password_until_tls` |
+| [ok] | `imap.host.starttls-pipeline`: Commands pipelined behind STARTTLS are not run. | RFC 9051 §6.2.1 | `crates/imapkit-server/tests/server.rs::what_is_piped_behind_starttls_is_never_run` |
+| [ok] | `imap.host.cleartext-switch`: A password in clear text is accepted only with the setting on, and the setting needs loopback listeners. | RFC 8314 §3.2 | `crates/imapkit-server/tests/server.rs::a_password_in_clear_needs_the_setting_and_a_loopback_peer` |
+| [ok] | `imap.host.auth`: LOGIN and AUTHENTICATE PLAIN (with and without an initial response) check the users file; another authorization identity is refused. | RFC 9051 §6.2.2 | `crates/imapkit-server/tests/server.rs::signing_in_with_login_and_authenticate_plain` |
+| [ok] | `imap.host.auth-limit`: Failed sign-ins per connection are bounded, then the connection is closed. | RFC 9051 §11.5 | `crates/imapkit-server/tests/server.rs::failed_sign_ins_end_the_connection` |
+| [ok] | `imap.host.select-fetch-expunge`: Mail delivered into the store is selected, fetched, flagged and expunged, and the file goes only at EXPUNGE or CLOSE. | RFC 9051 §6.4.3 | `crates/imapkit-server/tests/server.rs::delivered_mail_is_read_flagged_and_expunged` |
+| [ok] | `imap.host.examine`: An examined mailbox refuses STORE and EXPUNGE and CLOSE removes nothing. | RFC 9051 §6.3.3 | `crates/imapkit-server/tests/server.rs::an_examined_mailbox_cannot_be_changed` |
+| [ok] | `imap.host.uids`: UIDs and UIDVALIDITY last across a restart and a removed message's UID is not reused. | RFC 9051 §2.3.1.1 | `crates/imapkit-server/tests/server.rs::uids_and_their_validity_last_across_restarts` |
+| [ok] | `imap.host.one-mailbox`: Only INBOX exists: other names answer NO [NONEXISTENT], and CREATE, DELETE, RENAME, APPEND and COPY answer NO [CANNOT]. | RFC 9051 §7.1 | `crates/imapkit-server/tests/server.rs::only_the_inbox_exists` |
+| [ok] | `imap.host.search`: SEARCH keys over flags, headers, bodies, sizes, dates and sets; ESEARCH after ENABLE IMAP4rev2. | RFC 9051 §6.4.4 | `crates/imapkit-server/tests/server.rs::search_finds_by_flag_header_body_and_date` |
+| [ok] | `imap.host.sections`: FETCH sections reach into multiparts and BODYSTRUCTURE describes them. | RFC 9051 §6.4.5 | `crates/imapkit-server/tests/server.rs::sections_reach_into_a_multipart_message` |
+| [ok] | `imap.host.client`: The strict sans-I/O client reads the envelope and body structure the server wrote. | RFC 9051 §7.5.2 | `crates/imapkit-server/tests/server.rs::the_imapkit_client_reads_what_the_server_writes` |
+| [ok] | `imap.host.notices`: Another session's expunges, arrivals and flag changes are reported at NOOP with the numbers the client holds. | RFC 9051 §7.5.1 | `crates/imapkit-server/tests/server.rs::another_sessions_expunge_is_reported_with_the_right_numbers` |
+| [ok] | `imap.host.inuse`: EXPUNGE and CLOSE answer NO [INUSE] while another holder has the maildrop, and nothing is lost. | RFC 9051 §7.1 | `crates/imapkit-server/tests/server.rs::expunge_waits_for_nobody_but_reports_a_held_maildrop` |
+| [ok] | `imap.host.idle`: IDLE pushes mail that arrives within the poll interval. | RFC 2177 §3 | `crates/imapkit-server/tests/server.rs::idle_reports_mail_that_arrives` |
+| [ok] | `imap.host.unsendable`: A message that cannot be written (NUL in a section) or exceeds max-message is refused and the session goes on. | RFC 9051 §7.1 | `crates/imapkit-server/tests/server.rs::a_message_that_cannot_be_sent_is_refused_and_the_session_goes_on` |
+| [ok] | `imap.host.bad-lines`: A bare newline or an over-long line closes the connection; an unknown command is BAD. | RFC 9051 §2.2 | `crates/imapkit-server/tests/server.rs::a_wrong_line_ends_the_connection` |
+| [ok] | `imap.host.timeouts`: A connection that does not sign in is closed at login-timeout and a silent one at idle-timeout. | RFC 9051 §5.4 | `crates/imapkit-server/tests/server.rs::a_client_that_does_not_sign_in_is_closed` |
+| [ok] | `imap.host.connections`: Connections per peer are bounded and the refusal is a BYE. | RFC 9051 §7.1.5 | `crates/imapkit-server/tests/server.rs::connections_are_bounded` |
+| [ok] | `imap.host.settings`: The settings file is read strictly and listens on loopback by default. | RFC 8314 §3.2 | `crates/imapkit-server/tests/server.rs::the_settings_are_read_strictly_and_listen_on_loopback_by_default` |
+| [ok] | `imap.host.sets`: Sequence sets are read within bounds and written back as ranges. | RFC 9051 §9 | `crates/imapkit-server/src/sets.rs::sets_are_read_and_matched` |
+
 ## Open owner decisions
 
 - **D1. `IMAP4rev1` support.** A client that only spoke rev2 would fail against servers that advertise only rev1.
@@ -141,3 +171,16 @@ The same grammar from the other end.
   large bodies are fetched in pieces rather than raising them.
 - **D4. Server scope.** Recommendation: leave M4 until something in the portfolio needs an IMAP server. M4 was
   nevertheless built on 2026-12-13, as that day's assignment asked; it is the protocol end only.
+- **D5. A host crate with sockets in the workspace.** Invariant 3 of `AGENTS.md` says the library crates open no
+  socket. `imapkit-server` is a separate crate of the workspace (`std`, threads, `TcpListener`), as `pop3kit-server` is
+  in its workspace; the `imapkit` crate still opens none. Recommendation: keep it so, or move the host out into its
+  own repository if the invariant is read to cover the whole workspace. `AGENTS.md` was not edited.
+- **D6. Host defaults and copies.** `guard.rs` and `tls.rs` are copies of those of `pop3kit-server`; the limits are
+  its limits (3 failures, 10 per window, 100 connections, 10 per peer, 60 s to sign in), except idle-timeout (1800 s,
+  as RFC 9051 section 5.4 asks) and the two new settings `poll-interval` (5 s) and `max-message` (32 MiB; a message is
+  read whole into memory, so this bounds a connection). Recommendation: lift the guard and TLS glue into one shared crate
+  when a third host needs them.
+- **D7. What the host does not do.** One mailbox (no CREATE, APPEND, COPY, MOVE); no keywords (a keyword in STORE is
+  ignored) and `\Recent` is always 0; no SCRAM (the users file holds SCRAM verifiers, which allow password checks only);
+  no `CONDSTORE`, `QRESYNC` or `BINARY`. Changes made by other sessions are reported at NOOP, CHECK, EXPUNGE and on the
+  IDLE poll, not between other commands. Not tried with a real mail client, and not security-reviewed.

@@ -1,7 +1,7 @@
 # imapkit
 
 A sans-I/O IMAP protocol library in Rust: `IMAP4rev2` (RFC 9051), with what a client needs for `IMAP4rev1` servers,
-and the protocol of a server.
+and the protocol of a server, plus `imapkit-server`, a host that serves one mailbox from a delivery store.
 `no_std` + `alloc`, no `unsafe`, no third-party dependency. Not published; early.
 
 ## What works
@@ -22,11 +22,16 @@ and the protocol of a server.
   SASL continuations, announces `IDLE` and `ENABLE` for rev1 clients, refuses passwords in clear, answers an oversized synchronizing literal with `BAD`, and writes
   typed responses without letting a value end a line. It holds no mail: the application carries out the commands.
 
+- `imapkit-server`, a binary that runs the server end over sockets (see [Run the server](#run-the-server)).
+
 ## What does not work
 
 - Nothing has been run against another implementation, over real TLS or through a real DEFLATE stream.
 - No `LIST-STATUS`, `SORT`, `THREAD`, `QUOTA`, `ACL` or `METADATA`; the server answers any command it does not know
   with `BAD`, and an application cannot add one.
+- `imapkit-server` serves INBOX only: no `CREATE`, `APPEND`, `COPY` or `MOVE`, no keywords, no SCRAM, no `CONDSTORE`,
+  `QRESYNC` or `BINARY`; `\Recent` is always 0. Other sessions' changes are reported at `NOOP`, `CHECK`, `EXPUNGE`
+  and `IDLE` polls only. It has not been tried with a real mail client and has not had a security review.
 - The limits of each milestone are in [PLAN.md](PLAN.md).
 
 ## Use
@@ -86,6 +91,36 @@ loop {
 `ServerEvent::StartTls`, `Idle` and `AuthResponse` need the handling their documentation gives. After an error,
 send what `take_output` still holds, which is the `BYE`, and close.
 
+## Run the server
+
+    cargo run -p imapkit-server -- settings.conf [--stop-on-stdin-eof]
+
+It reads accounts from the users file smtpkit uses and mail from the store smtpkit delivers into
+(`mxkit_host::DirMailStore`). `--stop-on-stdin-eof` stops it when standard input closes, for a supervisor or a test.
+The settings file is lines of `key value`; `#` starts a comment; an unknown or repeated key is an error.
+
+| Key | Meaning | Default |
+|---|---|---|
+| `listen-tls` | Implicit TLS listener, repeatable (`127.0.0.1:993`) | `127.0.0.1:993` if neither is given |
+| `listen` | Clear listener offering STARTTLS, repeatable | none |
+| `tls-certificate`, `tls-key` | PEM certificate chain and key | required |
+| `users` | The users file (`account SCRAM-SHA-256 ...`); passwords are checked against it | required |
+| `store` | The mail directory | required |
+| `state` | The directory for UIDs and UIDVALIDITY; it belongs to this server alone, so not the one `pop3kit-server` uses | required |
+| `allow-cleartext-auth` | `on` allows `LOGIN` and `PLAIN` without TLS; only with loopback listeners | `off` |
+| `login-timeout` | Seconds to sign in | 60 |
+| `idle-timeout` | Seconds of silence before `BYE` (RFC 9051 section 5.4 asks for at least 1800) | 1800 |
+| `poll-interval` | Seconds between looks at the store during `IDLE` | 5 |
+| `max-message` | Largest message sent, in octets (a message is read whole) | 33554432 |
+| `auth-failures` | Failed sign-ins before the connection is closed | 3 |
+| `auth-failures-per-window`, `window` | Failures per peer per window of seconds | 10, 3600 |
+| `max-connections`, `max-per-peer` | Connection limits | 100, 10 |
+| `max-messages` | Messages listed per mailbox | 20000 |
+
+Before TLS the server announces `STARTTLS` and `LOGINDISABLED`, and `AUTHENTICATE` and `LOGIN` answer
+`NO [PRIVACYREQUIRED]`. `\Deleted` messages stay in the store until `EXPUNGE` or `CLOSE`, which remove them while
+holding the maildrop lock, so an `EXPUNGE` meets `NO [INUSE]` if another process (a POP3 session) holds it.
+
 ## Develop
 
     cargo fmt --check
@@ -93,5 +128,5 @@ send what `take_output` still holds, which is the `BYE`, and close.
     cargo test
     cargo doc --no-deps
 
-`mxkit` and `cryptokit` (which `mxkit-sasl` uses) must be checked out beside this repository. Minimum supported Rust version: 1.85 (see `docs/msrv.md`).
+`mxkit` and `cryptokit` (which `mxkit-sasl` uses) must be checked out beside this repository, and `tlskit` for `imapkit-server`. Minimum supported Rust version: 1.85 (see `docs/msrv.md`).
 Contributing: `CONTRIBUTING.md`. Design: [PLAN.md](PLAN.md).
