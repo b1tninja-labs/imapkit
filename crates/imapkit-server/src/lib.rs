@@ -12,6 +12,7 @@ mod config;
 mod fetch;
 mod guard;
 mod host;
+mod log;
 mod mail;
 mod mailbox;
 mod search;

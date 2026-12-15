@@ -4,7 +4,7 @@
 
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use imapkit::sasl::PlainRequest;
@@ -19,6 +19,7 @@ use crate::config::is_loopback;
 use crate::fetch::{self, Item, Unsendable};
 use crate::guard::Permit;
 use crate::host::Shared;
+use crate::log;
 use crate::mail;
 use crate::mailbox::{Changes, Entry, FlagArg, Selected, flag_names, parse_flag, reconcile};
 use crate::search::{self, Lazy, SearchError, Target};
@@ -27,7 +28,9 @@ use crate::tls;
 
 /// How often a waiting connection looks at the clock and the stop flag.
 const TICK: Duration = Duration::from_millis(200);
-/// The longest a write may make no progress.
+/// The longest one call to write may wait, which also bounds how soon a stopping server gives up on a client that
+/// reads nothing. A write that times out ends the session: the operating system does not say how much of it was
+/// sent, so it could not be taken up again.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 /// The longest a TLS handshake may take, when the sign-in time is not shorter.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -232,12 +235,14 @@ impl Connection<'_> {
 
     /// Pass arriving octets through TLS, if any, to the protocol.
     fn receive(&mut self, data: &[u8]) -> io::Result<Next> {
+        let deadline = self.deadline();
         let plaintext = match &mut self.tls {
             None => data.to_vec(),
             Some(session) => {
                 let received = session.receive(data);
                 // Handshake flights, and the alert of a failure.
-                self.stream.write_all(&session.take_output())?;
+                let flights = session.take_output();
+                write_by(&mut self.stream, &flights, deadline, &self.shared.stop)?;
                 if received.established {
                     // Before the protocol sees anything that came inside TLS.
                     if self.upgrading && self.server.tls_established().is_err() {
@@ -256,6 +261,26 @@ impl Connection<'_> {
             return Ok(Next::Close);
         }
         Ok(Next::Continue)
+    }
+
+    /// The instant after which the connection is given up, whatever it is doing: reading, waiting, or writing to a
+    /// client that does not read.
+    fn deadline(&self) -> Instant {
+        let settings = &self.shared.settings;
+        let mut at = self.heard + settings.idle_timeout;
+        if self.account.is_none() {
+            at = at.min(self.connected + settings.login_timeout);
+        }
+        if self.tls.as_ref().is_some_and(|t| !t.is_established()) {
+            at = at.min(self.handshake_began + HANDSHAKE_TIMEOUT.min(settings.login_timeout));
+        }
+        at
+    }
+
+    /// Write octets to the socket, which are TLS records when the connection has TLS, and give up at the deadline.
+    fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        let deadline = self.deadline();
+        write_by(&mut self.stream, data, deadline, &self.shared.stop)
     }
 
     fn expired(&self) -> Expiry {
@@ -280,12 +305,13 @@ impl Connection<'_> {
     /// Write protocol octets, through TLS when the connection has it.
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
         match &mut self.tls {
-            None => self.stream.write_all(data),
+            None => self.write(data),
             Some(session) => {
                 if !session.send(data) {
                     return Err(io::Error::other("TLS can no longer send"));
                 }
-                self.stream.write_all(&session.take_output())
+                let records = session.take_output();
+                self.write(&records)
             }
         }
     }
@@ -306,7 +332,8 @@ impl Connection<'_> {
         self.flush()?;
         if let Some(session) = &mut self.tls {
             session.close();
-            self.stream.write_all(&session.take_output())?;
+            let alert = session.take_output();
+            self.write(&alert)?;
         }
         // A connection that is gone already is closed.
         let _ = self.stream.shutdown(Shutdown::Write);
@@ -343,11 +370,11 @@ impl Connection<'_> {
         match error {
             StoreError::Locked => self.no("INUSE", "the mailbox is in use"),
             StoreError::CorruptState => {
-                eprintln!("the mail state cannot be read");
+                log::limited(format_args!("the mail state cannot be read"));
                 self.no("SERVERBUG", "cannot open the mailbox")
             }
             other => {
-                eprintln!("the mail store failed: {other}");
+                log::limited(format_args!("the mail store failed: {other}"));
                 self.no("UNAVAILABLE", "cannot read the mailbox now")
             }
         }
@@ -508,7 +535,7 @@ impl Connection<'_> {
     }
 
     fn sign_in_failed(&mut self) -> io::Result<Next> {
-        eprintln!("sign-in refused from {}", self.peer.ip());
+        log::limited(format_args!("sign-in refused from {}", self.peer.ip()));
         self.failures += 1;
         let next = self.no("AUTHENTICATIONFAILED", "invalid user name or password")?;
         if self.failures >= self.shared.settings.auth_failures {
@@ -518,9 +545,36 @@ impl Connection<'_> {
         Ok(next)
     }
 
+    /// Wait out `wait` (see the guard), watching the clock and the stop flag. `Some` when the connection is to be
+    /// given up instead, as [`Expiry::Silent`] or [`Expiry::Bye`].
+    fn pause(&mut self, wait: Duration) -> Option<Expiry> {
+        let until = Instant::now() + wait;
+        loop {
+            // A wait the server imposed is not the client's idleness.
+            self.heard = Instant::now();
+            if self.shared.stop.load(Ordering::SeqCst) {
+                return Some(Expiry::Bye("server shutting down"));
+            }
+            match self.expired() {
+                Expiry::No => {}
+                over => return Some(over),
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            std::thread::sleep(left.min(TICK));
+        }
+    }
+
     fn sign_in(&mut self, name: &str, password: &[u8], authzid: Option<&str>) -> io::Result<Next> {
-        if !self.permit.attempt(Instant::now()) {
-            return self.no("UNAVAILABLE", "too many failed sign-ins, try again later");
+        // Nobody is refused for the failures of others; an address that fails often is made to wait.
+        let attempt = self.permit.attempt(name, Instant::now());
+        if let Some(over) = self.pause(attempt.wait) {
+            if let Expiry::Bye(text) = over {
+                let _ = self.server.bye(text);
+            }
+            return Ok(Next::Close);
         }
         let verdict = self.shared.identity.check_password(name, password);
         match verdict {
@@ -528,8 +582,8 @@ impl Connection<'_> {
             Verdict::Accepted(account)
                 if authzid.is_none_or(|z| account_of(z).as_ref() == Some(&account)) =>
             {
-                self.permit.succeeded();
-                eprintln!("{account} signed in from {}", self.peer.ip());
+                self.permit.succeeded(&attempt);
+                log::line(format_args!("{account} signed in from {}", self.peer.ip()));
                 self.account = Some(account);
                 // What clear text no longer offers is left out, as the capabilities of a signed-in client.
                 let capabilities: Vec<String> = self
@@ -549,7 +603,7 @@ impl Connection<'_> {
             }
             Verdict::Accepted(_) | Verdict::Refused => self.sign_in_failed(),
             Verdict::Unavailable => {
-                self.permit.succeeded();
+                self.permit.succeeded(&attempt);
                 self.no("UNAVAILABLE", "cannot check now, try again later")
             }
         }
@@ -723,7 +777,7 @@ impl Connection<'_> {
         match self.refresh() {
             Ok(changes) => self.announce(changes),
             Err(e) => {
-                eprintln!("cannot look at the mailbox: {e}");
+                log::limited(format_args!("cannot look at the mailbox: {e}"));
                 Ok(())
             }
         }
@@ -1194,6 +1248,38 @@ impl Connection<'_> {
         }
         self.ok("SEARCH completed")
     }
+}
+
+/// Write all of `data` to a socket by `deadline`. A client that reads nothing, or one octet at a time, cannot keep the
+/// connection past it: each call to write waits no longer than what is left, and one that makes no progress in that
+/// time ends the write with an error, as does the deadline or a stop after any write that leaves something unsent.
+fn write_by(
+    stream: &mut TcpStream,
+    mut data: &[u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    while !data.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        // Zero is not a timeout, it is an error.
+        stream.set_write_timeout(Some(left.clamp(Duration::from_millis(1), WRITE_TIMEOUT)))?;
+        match stream.write(data) {
+            Ok(0) => return Err(ErrorKind::WriteZero.into()),
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            // A timeout is a client that is not reading.
+            Err(e) => return Err(e),
+        }
+        if !data.is_empty() {
+            if stop.load(Ordering::SeqCst) {
+                return Err(io::Error::other("the server is stopping"));
+            }
+            if Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `local@domain` as an account.

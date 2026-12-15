@@ -46,7 +46,9 @@ pub struct Settings {
     pub login_timeout: Duration,
     /// Failed sign-ins after which a connection is closed.
     pub auth_failures: u32,
-    /// Failed sign-ins from one address within `window`, after which its passwords are not looked at.
+    /// Failed sign-ins of one account from one address within `window`, after which that account's attempts from
+    /// it wait. Ten times as many from one address, across accounts, slow all of its attempts. No password is
+    /// refused for the failures of others.
     pub auth_failures_per_window: u32,
     /// The span of the above.
     pub window: Duration,
@@ -138,7 +140,7 @@ impl Settings {
     /// | `idle-timeout` | seconds, 1 to 86400; RFC 9051 section 5.4 asks for at least 1800 | 1800 |
     /// | `login-timeout` | seconds from connecting to signing in, 1 to 3600 | 60 |
     /// | `auth-failures` | failed sign-ins on one connection, 1 to 100 | 3 |
-    /// | `auth-failures-per-window` | failed sign-ins from one address, 1 to 100000 | 10 |
+    /// | `auth-failures-per-window` | failed sign-ins of one account from one address before its attempts wait 1, 2, 4 ... at most 30 seconds each (or half the login timeout); ten times as many from one address slow all of its attempts; no password is refused; 1 to 100000 | 10 |
     /// | `window` | seconds, 1 to 2592000 | 3600 |
     /// | `max-messages` | 1 to 200000 | 20000 |
     /// | `poll-interval` | seconds between looks at the store during `IDLE`, 1 to 3600 | 5 |

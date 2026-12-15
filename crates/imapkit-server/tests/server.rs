@@ -3,11 +3,11 @@
 //! `imapkit` client, which reads what the server wrote with the strict reader of the library.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -238,6 +238,15 @@ impl Peer {
         };
         stream.set_read_timeout(None).unwrap();
         self.wire = handshake(stream);
+    }
+
+    /// Write octets to a server that may close before they are all sent; a refusal is not an error here.
+    fn write_into_a_closing_server(&mut self, bytes: &[u8]) {
+        match &mut self.wire {
+            Wire::Clear(stream) => drop(std::io::Write::write_all(stream, bytes)),
+            Wire::Tls(driver) => drop(driver.send(bytes)),
+            Wire::Gone => {}
+        }
     }
 
     fn write(&mut self, bytes: &[u8]) {
@@ -1011,7 +1020,8 @@ fn a_wrong_line_ends_the_connection() {
     assert!(text.contains("* BYE"), "{text}");
     let mut peer = server.implicit();
     peer.greeting();
-    peer.write(&vec![b'a'; 1_300_000]);
+    // The server closes at the first octet past its limit, which may be before the client is done writing.
+    peer.write_into_a_closing_server(&vec![b'a'; 1_300_000]);
     assert!(peer.closed(Duration::from_secs(20)));
     // An unknown command and an untagged line are answered, not fatal.
     let mut peer = server.implicit();
@@ -1146,4 +1156,125 @@ fn stopping_the_server_says_bye() {
     assert!(peer.text().contains("* BYE") || peer.closed(Duration::from_secs(5)));
     // A session that is stopped removes nothing.
     assert_eq!(scratch.mailbox().read_dir().unwrap().count(), 1);
+}
+
+/// An identity source that says how often it was asked.
+struct Counted(Arc<UsersFile>, AtomicUsize);
+
+impl Identity for Counted {
+    fn mechanisms(&self) -> Mechanisms {
+        self.0.mechanisms()
+    }
+
+    fn check_password(&self, username: &str, password: &[u8]) -> Verdict {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.check_password(username, password)
+    }
+}
+
+/// Failures close a connection, and slow an account at an address; they refuse no password, and the failures of one
+/// account are no hindrance to another at the same address.
+#[test]
+fn failed_sign_ins_slow_an_account_and_close_a_connection_but_refuse_nobody() {
+    let scratch = Scratch::new();
+    let identity = Arc::new(Counted(scratch.users(), AtomicUsize::new(0)));
+    let settings =
+        scratch.settings("auth-failures 2\nauth-failures-per-window 1\nallow-cleartext-auth on\n");
+    let server = Running::with(settings, identity.clone(), Arc::new(scratch.store()));
+    let mut peer = server.clear();
+    peer.greeting();
+    assert!(
+        peer.run(&format!("LOGIN {ALICE} wrong"))
+            .contains("NO [AUTHENTICATIONFAILED]")
+    );
+    assert!(
+        peer.run("LOGIN nobody@example.org wrong")
+            .contains("NO [AUTHENTICATIONFAILED]")
+    );
+    // The connection is closed after the second.
+    assert!(peer.closed(Duration::from_secs(5)));
+
+    // Alice has failed once, which is her limit. Bob, at the same address, signs in with his password, at once.
+    let mut bob = server.clear();
+    bob.greeting();
+    let start = Instant::now();
+    bob.ok(&format!("LOGIN bob@example.org {PASSWORD}"));
+    assert!(start.elapsed() < Duration::from_millis(900));
+
+    let mut peer = server.clear();
+    peer.greeting();
+    assert!(
+        peer.run(&format!("LOGIN {ALICE} wrong"))
+            .contains("NO [AUTHENTICATIONFAILED]")
+    );
+    // Now alice is made to wait, and the right password is looked at all the same, under its own tag.
+    let start = Instant::now();
+    let reply = peer.run(&format!("LOGIN {ALICE} {PASSWORD}"));
+    assert!(reply.contains(" OK"), "{reply}");
+    assert!(start.elapsed() >= Duration::from_millis(900));
+    assert_eq!(identity.1.load(Ordering::SeqCst), 5);
+}
+
+/// Pipeline `CAPABILITY` and read nothing, until the server can take no more.
+fn flood_without_reading(peer: &mut Peer) {
+    let Wire::Clear(stream) = &mut peer.wire else {
+        panic!("not in clear text");
+    };
+    stream
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let chunk = "a CAPABILITY\r\n".repeat(10_000);
+    let start = Instant::now();
+    // The buffers of both ends fill, or the server has given up on the client; either ends the writes.
+    while stream.write(chunk.as_bytes()).is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(60), "never filled");
+    }
+}
+
+/// A new connection that is greeted, once the one slot of an address is free.
+fn wait_for_slot(server: &Running) -> Peer {
+    let start = Instant::now();
+    loop {
+        let mut peer = server.clear();
+        if peer
+            .line(Duration::from_secs(1))
+            .is_some_and(|line| line.starts_with("* OK"))
+        {
+            return peer;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the slot is still held"
+        );
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The timeouts hold for a client that stops reading, which blocks the server in a write.
+#[test]
+fn a_client_that_reads_nothing_does_not_hold_its_slot_past_the_login_timeout() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "login-timeout 2\nmax-per-peer 1\n");
+    let mut stalled = server.clear();
+    stalled.greeting();
+    flood_without_reading(&mut stalled);
+    // `stalled` is still open: it is the server that let go.
+    let free = wait_for_slot(&server);
+    drop((free, stalled));
+}
+
+#[test]
+fn a_signed_in_client_that_reads_nothing_does_not_hold_its_slot_past_the_idle_timeout() {
+    let scratch = Scratch::new();
+    let server = Running::start(
+        &scratch,
+        "idle-timeout 2\nmax-per-peer 1\nallow-cleartext-auth on\n",
+    );
+    let mut stalled = server.clear();
+    stalled.greeting();
+    stalled.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
+    flood_without_reading(&mut stalled);
+    let mut free = wait_for_slot(&server);
+    free.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
+    drop(stalled);
 }
