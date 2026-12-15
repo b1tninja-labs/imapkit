@@ -1,0 +1,27 @@
+[package]
+name = "imapkit-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "A small IMAP server over Implicit TLS or STARTTLS for the mail smtpkit-server delivers."
+readme = "../../README.md"
+publish = false
+
+# First-party sibling path dependencies only.
+[dependencies]
+imapkit = { path = "../imapkit", version = "0.1.0" }
+# Who may sign in and where mail lives: the users file and the delivery store of smtpkit-server.
+mxkit-host = { path = "../../../mxkit/crates/mxkit-host", version = "0.1.0" }
+# Base64 of the AUTHENTICATE exchange.
+mxkit-core = { path = "../../../mxkit/crates/mxkit-core", version = "0.1.0" }
+# Header fields, addresses, dates and the MIME tree of a stored message, for ENVELOPE, BODYSTRUCTURE and SEARCH.
+mxkit-message = { path = "../../../mxkit/crates/mxkit-message", version = "0.1.0" }
+# The TLS server engine, with operating-system entropy.
+tlskit = { path = "../../../tlskit", version = "0.2.0" }
+tlskit-io = { path = "../../../tlskit/tlskit-io", version = "0.2.0" }
+# PEM and private keys.
+tlskit-pki = { path = "../../../tlskit/tlskit-pki", version = "0.2.0" }
+
+[lints]
+workspace = true
