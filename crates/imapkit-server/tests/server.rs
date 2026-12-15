@@ -1,0 +1,1149 @@
+//! The server on loopback, over the delivery store's layout. Clients are a TLS peer written for these tests that
+//! accepts any certificate (the transcript is what is tried, not the trust) and, in a few tests, the sans-I/O
+//! `imapkit` client, which reads what the server wrote with the strict reader of the library.
+
+use std::fs;
+use std::io::Read;
+use std::net::{SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use imapkit::{Client, Data, Event, Limits, MessageData, Status, Tag, Transport};
+use imapkit_server::{Host, Settings, StartError, StopHandle};
+use mxkit_core::base64;
+use mxkit_host::{
+    Account, DirMailStore, Identity, MailStore, Mechanisms, ScramCredentials, ScramHash, UsersFile,
+    Verdict,
+};
+use tlskit::auth::{Authenticator, ServerAuth, Verdict as TrustVerdict};
+use tlskit::tls::{Client as TlsClient, ConfigBuilder};
+use tlskit_io::DriveError;
+use tlskit_io::clock::MonotonicClock;
+use tlskit_io::random;
+use tlskit_io::tcp::TcpDriver;
+
+const PASSWORD: &str = "test-only-password";
+const ALICE: &str = "alice@example.org";
+
+static NUMBER: AtomicU64 = AtomicU64::new(0);
+
+fn data(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data")
+        .join(name)
+}
+
+/// A delivery store, a state directory and a users file of two accounts.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "imapkit-server-{}-{}-{nanos}",
+            std::process::id(),
+            NUMBER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(base.join("mail")).unwrap();
+        let line = |account: &str| {
+            let c = ScramCredentials::derive(ScramHash::Sha256, PASSWORD, &[5; 16], 4096).unwrap();
+            format!(
+                "{account} SCRAM-SHA-256 4096 {} {} {}\n",
+                base64::encode(c.salt()),
+                base64::encode(c.stored_key()),
+                base64::encode(c.server_key())
+            )
+        };
+        fs::write(base.join("users"), line(ALICE) + &line("bob@example.org")).unwrap();
+        Self(base)
+    }
+
+    fn settings(&self, extra: &str) -> Settings {
+        let base = self.0.display();
+        Settings::parse(&format!(
+            "listen-tls 127.0.0.1:0\nlisten 127.0.0.1:0\ntls-certificate {}\ntls-key {}\n\
+             users {base}/users\nstore {base}/mail\nstate {base}/state\npoll-interval 1\n{extra}",
+            data("leaf.pem").display(),
+            data("leaf.key").display(),
+        ))
+        .unwrap()
+    }
+
+    fn mailbox(&self) -> PathBuf {
+        self.0
+            .join("mail")
+            .join("example.org")
+            .join("alice")
+            .join("new")
+    }
+
+    /// A message as the writer of the store names it.
+    fn deliver(&self, seconds: u64, content: &[u8]) -> PathBuf {
+        fs::create_dir_all(self.mailbox()).unwrap();
+        let path = self.mailbox().join(format!("{seconds:012}.000000000.7.0"));
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn users(&self) -> Arc<UsersFile> {
+        Arc::new(UsersFile::open(self.0.join("users")).unwrap())
+    }
+
+    fn store(&self) -> DirMailStore {
+        DirMailStore::open(self.0.join("mail"), self.0.join("state")).unwrap()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn mail(subject: &str, body: &str) -> Vec<u8> {
+    format!(
+        "Date: Mon, 7 Feb 1994 21:52:25 -0800\r\nFrom: Ann <ann@sender.test>\r\nTo: alice@example.org\r\n\
+         Subject: {subject}\r\nMessage-ID: <{subject}@sender.test>\r\n\r\n{body}\r\n"
+    )
+    .into_bytes()
+}
+
+/// A running server, stopped when dropped.
+struct Running {
+    tls: SocketAddr,
+    starttls: SocketAddr,
+    stop: StopHandle,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Running {
+    fn start(scratch: &Scratch, extra: &str) -> Self {
+        Self::with(
+            scratch.settings(extra),
+            scratch.users(),
+            Arc::new(scratch.store()),
+        )
+    }
+
+    fn with(settings: Settings, identity: Arc<dyn Identity>, store: Arc<dyn MailStore>) -> Self {
+        let host = Host::bind(settings, identity, store).unwrap();
+        let addresses = host.local_addrs().unwrap();
+        assert!(addresses[0].1 && !addresses[1].1);
+        let stop = host.stop_handle();
+        Self {
+            tls: addresses[0].0,
+            starttls: addresses[1].0,
+            stop,
+            thread: Some(thread::spawn(move || host.run())),
+        }
+    }
+
+    fn halt(&mut self) {
+        self.stop.stop();
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+    }
+
+    fn implicit(&self) -> Peer {
+        Peer::tls(self.tls)
+    }
+
+    fn clear(&self) -> Peer {
+        Peer::clear(self.starttls)
+    }
+
+    /// A signed-in session with INBOX selected.
+    fn selected(&self) -> Peer {
+        let mut peer = self.implicit();
+        peer.greeting();
+        peer.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
+        peer.ok("SELECT INBOX");
+        peer
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.halt();
+    }
+}
+
+/// Trust is not what these tests try.
+struct Accept;
+
+impl Authenticator for Accept {
+    fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> TrustVerdict {
+        TrustVerdict::Accept
+    }
+}
+
+enum Wire {
+    Clear(TcpStream),
+    Tls(Box<TcpDriver<TlsClient<Accept>>>),
+    Gone,
+}
+
+struct Peer {
+    wire: Wire,
+    buffer: Vec<u8>,
+    count: u32,
+}
+
+fn handshake(stream: TcpStream) -> Wire {
+    let config = ConfigBuilder {
+        server_name: Some("pop.example.test".into()),
+        ..ConfigBuilder::default()
+    }
+    .build()
+    .unwrap();
+    let engine = TlsClient::new(config, random::boxed(), Accept).unwrap();
+    let mut driver = TcpDriver::new(engine, stream, MonotonicClock::new()).unwrap();
+    driver.handshake(Duration::from_secs(30)).unwrap();
+    Wire::Tls(Box::new(driver))
+}
+
+impl Peer {
+    fn clear(address: SocketAddr) -> Self {
+        let stream = TcpStream::connect(address).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        Self {
+            wire: Wire::Clear(stream),
+            buffer: Vec::new(),
+            count: 0,
+        }
+    }
+
+    fn tls(address: SocketAddr) -> Self {
+        let stream = TcpStream::connect(address).unwrap();
+        Self {
+            wire: handshake(stream),
+            buffer: Vec::new(),
+            count: 0,
+        }
+    }
+
+    /// Begin TLS on a clear connection, after the server accepted `STARTTLS`.
+    fn upgrade(&mut self) {
+        let Wire::Clear(stream) = std::mem::replace(&mut self.wire, Wire::Gone) else {
+            panic!("not in clear text");
+        };
+        stream.set_read_timeout(None).unwrap();
+        self.wire = handshake(stream);
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        match &mut self.wire {
+            Wire::Clear(stream) => std::io::Write::write_all(stream, bytes).unwrap(),
+            Wire::Tls(driver) => driver.send(bytes).unwrap(),
+            Wire::Gone => panic!("gone"),
+        }
+    }
+
+    /// More octets, or `false` at the end of the connection or after `wait`.
+    fn fill(&mut self, wait: Duration) -> bool {
+        match &mut self.wire {
+            Wire::Clear(stream) => {
+                let deadline = Instant::now() + wait;
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) => return false,
+                        Ok(n) => {
+                            self.buffer.extend_from_slice(&chunk[..n]);
+                            return true;
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            if Instant::now() >= deadline {
+                                return false;
+                            }
+                        }
+                        Err(_) => return false,
+                    }
+                }
+            }
+            Wire::Tls(driver) => match driver.recv(wait) {
+                Ok(Some(bytes)) => {
+                    self.buffer.extend_from_slice(&bytes);
+                    true
+                }
+                Ok(None) | Err(_) => false,
+            },
+            Wire::Gone => false,
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buffer).into_owned()
+    }
+
+    /// Everything up to and including the line that begins with `tag` and a space.
+    fn until(&mut self, tag: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let text = self.text();
+            let marker = format!("{tag} ");
+            let at = if text.starts_with(&marker) {
+                Some(0)
+            } else {
+                text.find(&format!("\r\n{marker}")).map(|i| i + 2)
+            };
+            if let Some(at) = at {
+                if let Some(end) = text[at..].find("\r\n") {
+                    let upto = at + end + 2;
+                    self.buffer.drain(..upto);
+                    return text[..upto].to_owned();
+                }
+            }
+            assert!(Instant::now() < deadline, "no {tag} answer in {text:?}");
+            self.fill(Duration::from_millis(500));
+        }
+    }
+
+    /// The next line, or `None` when none comes within `wait`.
+    fn line(&mut self, wait: Duration) -> Option<String> {
+        let deadline = Instant::now() + wait;
+        loop {
+            let text = self.text();
+            if let Some(end) = text.find("\r\n") {
+                self.buffer.drain(..end + 2);
+                return Some(text[..end].to_owned());
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            self.fill(Duration::from_millis(200));
+        }
+    }
+
+    fn greeting(&mut self) -> String {
+        self.line(Duration::from_secs(20)).expect("a greeting")
+    }
+
+    /// Send a command under a fresh tag and read to its completion.
+    fn run(&mut self, command: &str) -> String {
+        self.count += 1;
+        let tag = format!("t{}", self.count);
+        self.write(format!("{tag} {command}\r\n").as_bytes());
+        self.until(&tag)
+    }
+
+    fn ok(&mut self, command: &str) -> String {
+        let reply = self.run(command);
+        let last = reply.trim_end().rsplit("\r\n").next().unwrap().to_owned();
+        assert!(last.contains(" OK"), "{command}: {reply}");
+        reply
+    }
+
+    /// Whether the server has closed, within `wait`.
+    fn closed(&mut self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        loop {
+            if !self.fill(Duration::from_millis(200)) && self.at_end() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+        }
+    }
+
+    fn at_end(&mut self) -> bool {
+        match &mut self.wire {
+            Wire::Clear(stream) => {
+                let mut one = [0u8; 1];
+                matches!(stream.peek(&mut one), Ok(0))
+            }
+            Wire::Tls(driver) => matches!(
+                driver.recv(Duration::from_millis(100)),
+                Ok(None) | Err(DriveError::Closed | DriveError::Truncated | DriveError::Io(_))
+            ),
+            Wire::Gone => true,
+        }
+    }
+
+    fn chunk(&mut self) -> Vec<u8> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.buffer.is_empty() {
+            assert!(Instant::now() < deadline, "nothing arrived");
+            self.fill(Duration::from_millis(500));
+        }
+        std::mem::take(&mut self.buffer)
+    }
+}
+
+// ---- the transcript tests -----------------------------------------------------------------------------------
+
+#[test]
+fn a_clear_connection_offers_starttls_and_no_password_until_tls() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "");
+    let mut peer = server.clear();
+    let greeting = peer.greeting();
+    assert!(
+        greeting.starts_with("* OK [CAPABILITY IMAP4rev2 IMAP4rev1"),
+        "{greeting}"
+    );
+    let caps = peer.run("CAPABILITY");
+    assert!(
+        caps.contains(" STARTTLS") && caps.contains(" LOGINDISABLED"),
+        "{caps}"
+    );
+    assert!(!caps.contains("AUTH=PLAIN"), "{caps}");
+    let login = peer.run(&format!("LOGIN {ALICE} {PASSWORD}"));
+    assert!(login.contains("NO [PRIVACYREQUIRED]"), "{login}");
+    let auth = peer.run("AUTHENTICATE PLAIN");
+    assert!(auth.contains("NO [PRIVACYREQUIRED]"), "{auth}");
+    assert!(peer.ok("STARTTLS").contains("OK"));
+    peer.upgrade();
+    let caps = peer.run("CAPABILITY");
+    assert!(
+        caps.contains("AUTH=PLAIN") && caps.contains("SASL-IR"),
+        "{caps}"
+    );
+    assert!(
+        !caps.contains("STARTTLS") && !caps.contains("LOGINDISABLED"),
+        "{caps}"
+    );
+    peer.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
+    let state = peer.run("SELECT INBOX");
+    assert!(state.contains("t7 OK [READ-WRITE]"), "{state}");
+}
+
+#[test]
+fn what_is_piped_behind_starttls_is_never_run() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "");
+    let mut peer = server.clear();
+    peer.greeting();
+    peer.write(format!("a STARTTLS\r\nb LOGIN {ALICE} {PASSWORD}\r\n").as_bytes());
+    let reply = peer.until("a");
+    assert!(reply.contains("a OK"), "{reply}");
+    peer.upgrade();
+    // Had the login run, this would be answered in the selected state of a signed-in user.
+    let reply = peer.run("SELECT INBOX");
+    assert!(
+        reply.contains("t1 BAD") || reply.contains("t1 NO"),
+        "{reply}"
+    );
+    assert!(!peer.text().contains("b OK"), "{}", peer.text());
+}
+
+#[test]
+fn a_password_in_clear_needs_the_setting_and_a_loopback_peer() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "allow-cleartext-auth on\n");
+    let mut peer = server.clear();
+    let greeting = peer.greeting();
+    assert!(
+        greeting.contains("AUTH=PLAIN") && !greeting.contains("LOGINDISABLED"),
+        "{greeting}"
+    );
+    peer.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
+    // The setting is held to loopback listeners.
+    let text = "listen 0.0.0.0:0\ntls-certificate x\ntls-key y\nusers u\nstore s\nstate t\nallow-cleartext-auth on\n";
+    assert!(Settings::parse(text).is_err());
+    let settings = Settings::parse(&text.replace("0.0.0.0:0", "127.0.0.1:0")).unwrap();
+    assert!(settings.allow_cleartext_auth);
+}
+
+#[test]
+fn signing_in_with_login_and_authenticate_plain() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "");
+    // The initial response in the command, then the empty-challenge form.
+    let plain = base64::encode(format!("\0{ALICE}\0{PASSWORD}").as_bytes());
+    let mut peer = server.implicit();
+    peer.greeting();
+    let reply = peer.run(&format!("AUTHENTICATE PLAIN {plain}"));
+    assert!(reply.contains("OK [CAPABILITY IMAP4rev2"), "{reply}");
+    assert!(!reply.contains("AUTH=PLAIN"), "{reply}");
+    let mut peer = server.implicit();
+    peer.greeting();
+    peer.write(b"a AUTHENTICATE PLAIN\r\n");
+    assert_eq!(peer.line(Duration::from_secs(10)).unwrap(), "+ ");
+    peer.write(format!("{plain}\r\n").as_bytes());
+    assert!(peer.until("a").contains("a OK"));
+    // A wrong password, the right one for someone else as authorization identity, and a cancelled exchange.
+    let mut peer = server.implicit();
+    peer.greeting();
+    let wrong = base64::encode(format!("\0{ALICE}\0nope").as_bytes());
+    assert!(
+        peer.run(&format!("AUTHENTICATE PLAIN {wrong}"))
+            .contains("NO [AUTHENTICATIONFAILED]")
+    );
+    let other = base64::encode(format!("bob@example.org\0{ALICE}\0{PASSWORD}").as_bytes());
+    assert!(
+        peer.run(&format!("AUTHENTICATE PLAIN {other}"))
+            .contains("NO [AUTHENTICATIONFAILED]")
+    );
+    peer.write(b"c AUTHENTICATE PLAIN\r\n");
+    peer.line(Duration::from_secs(10)).unwrap();
+    peer.write(b"*\r\n");
+    assert!(peer.until("c").contains("c BAD"));
+    // Neither the mechanism nor the password in LOGIN is taken for other forms.
+    assert!(peer.run("AUTHENTICATE SCRAM-SHA-256").contains("NO"));
+    assert!(peer.run(&format!("LOGIN {ALICE}")).contains("BAD"));
+    peer.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
+}
+
+#[test]
+fn failed_sign_ins_end_the_connection() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "auth-failures 2\n");
+    let mut peer = server.implicit();
+    peer.greeting();
+    assert!(
+        peer.run(&format!("LOGIN {ALICE} wrong"))
+            .contains("NO [AUTHENTICATIONFAILED]")
+    );
+    // An unknown name is told the same way.
+    let reply = peer.run("LOGIN nobody@example.org wrong");
+    assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+    assert!(peer.closed(Duration::from_secs(5)));
+    assert!(
+        peer.text().contains("* BYE too many failed sign-ins"),
+        "{}",
+        peer.text()
+    );
+}
+
+#[test]
+fn delivered_mail_is_read_flagged_and_expunged() {
+    let scratch = Scratch::new();
+    let first = scratch.deliver(1000, &mail("one", "first body"));
+    let second = scratch.deliver(2000, &mail("two", "second body"));
+    let third = scratch.deliver(3000, &mail("three", "third body"));
+    let server = Running::start(&scratch, "");
+    let mut peer = server.implicit();
+    assert!(peer.greeting().starts_with("* OK"));
+    peer.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
+    let select = peer.ok("SELECT INBOX");
+    for want in [
+        "* FLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)",
+        "* 3 EXISTS",
+        "* 0 RECENT",
+        "* OK [UNSEEN 1]",
+        "* OK [UIDVALIDITY ",
+        "* OK [UIDNEXT 4]",
+        "* OK [PERMANENTFLAGS (\\Seen \\Answered \\Flagged \\Deleted \\Draft)]",
+        "t2 OK [READ-WRITE]",
+    ] {
+        assert!(select.contains(want), "{want} not in {select}");
+    }
+    let fetch = peer.ok("FETCH 1:2 (UID FLAGS RFC822.SIZE INTERNALDATE)");
+    assert!(
+        fetch.contains("* 1 FETCH (UID 1 FLAGS () RFC822.SIZE "),
+        "{fetch}"
+    );
+    assert!(
+        fetch.contains("INTERNALDATE \"") && fetch.contains("* 2 FETCH (UID 2 "),
+        "{fetch}"
+    );
+    // BODY[] sets \Seen and says so; BODY.PEEK[] does not.
+    let quiet = peer.ok("FETCH 1 BODY.PEEK[TEXT]");
+    assert!(
+        quiet.contains("BODY[TEXT] {12}\r\nfirst body\r\n)"),
+        "{quiet}"
+    );
+    assert!(!quiet.contains("FLAGS"), "{quiet}");
+    let seen = peer.ok("FETCH 1 BODY[TEXT]<0.5>");
+    assert!(seen.contains("BODY[TEXT]<0> {5}\r\nfirst"), "{seen}");
+    assert!(seen.contains("FLAGS (\\Seen)"), "{seen}");
+    // The flag is the store's: another session sees it.
+    let mut other = server.selected();
+    assert!(other.ok("FETCH 1 FLAGS").contains("FLAGS (\\Seen)"));
+    // STORE, with and without .SILENT, by number and by UID.
+    assert!(
+        peer.ok("STORE 2 +FLAGS (\\Deleted \\Flagged)")
+            .contains("* 2 FETCH (FLAGS (\\Flagged \\Deleted))")
+    );
+    assert_eq!(
+        peer.ok("STORE 3 +FLAGS.SILENT \\Deleted")
+            .matches("FETCH")
+            .count(),
+        0
+    );
+    assert!(
+        peer.ok("UID STORE 3 -FLAGS (\\Deleted)")
+            .contains("* 3 FETCH (UID 3 FLAGS ())")
+    );
+    assert!(peer.ok("STORE 2 FLAGS (\\Seen)").contains("FLAGS (\\Seen)"));
+    peer.ok("STORE 2 +FLAGS.SILENT \\Deleted");
+    // Nothing leaves the store before EXPUNGE.
+    assert!(second.exists());
+    let expunge = peer.ok("EXPUNGE");
+    assert!(expunge.contains("* 2 EXPUNGE\r\n"), "{expunge}");
+    assert!(!second.exists() && first.exists() && third.exists());
+    let check = peer.ok("SEARCH ALL");
+    assert!(check.contains("* SEARCH 1 2\r\n"), "{check}");
+    assert!(peer.ok("UID SEARCH ALL").contains("* SEARCH 1 3\r\n"));
+    // CLOSE removes what is marked, without a word.
+    peer.ok("UID STORE 3 +FLAGS.SILENT \\Deleted");
+    let close = peer.ok("CLOSE");
+    assert!(!close.contains("EXPUNGE"), "{close}");
+    assert!(!third.exists() && first.exists());
+    assert!(peer.run("FETCH 1 FLAGS").contains("BAD"));
+    assert!(peer.ok("LOGOUT").contains("* BYE"));
+    assert!(peer.closed(Duration::from_secs(5)));
+}
+
+#[test]
+fn an_examined_mailbox_cannot_be_changed() {
+    let scratch = Scratch::new();
+    let message = scratch.deliver(1000, &mail("one", "body"));
+    let server = Running::start(&scratch, "");
+    let mut peer = server.implicit();
+    peer.greeting();
+    peer.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
+    let examine = peer.ok("EXAMINE INBOX");
+    assert!(
+        examine.contains("[READ-ONLY]") && examine.contains("PERMANENTFLAGS ()"),
+        "{examine}"
+    );
+    assert!(
+        peer.run("STORE 1 +FLAGS (\\Deleted)")
+            .contains("NO [READ-ONLY]")
+    );
+    assert!(peer.run("EXPUNGE").contains("NO [READ-ONLY]"));
+    // Reading does not mark it seen, and CLOSE removes nothing.
+    assert!(!peer.ok("FETCH 1 BODY[]").contains("\\Seen"));
+    peer.ok("CLOSE");
+    assert!(message.exists());
+}
+
+#[test]
+fn uids_and_their_validity_last_across_restarts() {
+    let scratch = Scratch::new();
+    scratch.deliver(1000, &mail("one", "a"));
+    scratch.deliver(2000, &mail("two", "b"));
+    let mut server = Running::start(&scratch, "");
+    let mut peer = server.selected();
+    peer.ok("STORE 1 +FLAGS.SILENT \\Flagged");
+    let before = peer.ok("UID FETCH 1:* (UID FLAGS)");
+    peer.ok("STORE 2 +FLAGS.SILENT \\Deleted");
+    peer.ok("EXPUNGE");
+    let status = peer.ok("STATUS INBOX (UIDVALIDITY UIDNEXT MESSAGES)");
+    let validity = status
+        .split("UIDVALIDITY ")
+        .nth(1)
+        .unwrap()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>();
+    assert!(
+        status.contains("UIDNEXT 3") && status.contains("MESSAGES 1"),
+        "{status}"
+    );
+    drop(peer);
+    server.halt();
+    // A new process, and mail that came meanwhile.
+    scratch.deliver(3000, &mail("three", "c"));
+    let server = Running::start(&scratch, "");
+    let mut peer = server.selected();
+    let status = peer.ok("STATUS INBOX (UIDVALIDITY UIDNEXT MESSAGES)");
+    assert!(
+        status.contains(&format!("UIDVALIDITY {validity}")) && status.contains("UIDNEXT 4"),
+        "{status}"
+    );
+    let after = peer.ok("UID FETCH 1:* (UID FLAGS)");
+    assert!(
+        before.contains("* 1 FETCH (UID 1 FLAGS (\\Flagged))"),
+        "{before}"
+    );
+    assert!(
+        after.contains("* 1 FETCH (UID 1 FLAGS (\\Flagged))"),
+        "{after}"
+    );
+    // The removed message's UID is not given to the new one.
+    assert!(after.contains("* 2 FETCH (UID 3 "), "{after}");
+}
+
+#[test]
+fn only_the_inbox_exists() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "");
+    let mut peer = server.implicit();
+    peer.greeting();
+    peer.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
+    assert!(peer.run("SELECT Sent").contains("NO [NONEXISTENT]"));
+    assert!(
+        peer.run("EXAMINE Archive/2020")
+            .contains("NO [NONEXISTENT]")
+    );
+    assert!(
+        peer.run("STATUS Sent (MESSAGES)")
+            .contains("NO [NONEXISTENT]")
+    );
+    assert!(peer.run("CREATE Sent").contains("NO [CANNOT]"));
+    assert!(peer.run("CREATE inbox").contains("NO [ALREADYEXISTS]"));
+    assert!(peer.run("DELETE INBOX").contains("NO [CANNOT]"));
+    assert!(peer.run("RENAME INBOX Old").contains("NO [CANNOT]"));
+    assert!(peer.run("SUBSCRIBE Sent").contains("NO [NONEXISTENT]"));
+    peer.ok("SUBSCRIBE INBOX");
+    let list = peer.ok("LIST \"\" \"*\"");
+    assert!(
+        list.contains("* LIST (\\HasNoChildren) \"/\" INBOX\r\n"),
+        "{list}"
+    );
+    assert_eq!(list.matches("* LIST").count(), 1);
+    assert!(
+        peer.ok("LIST \"\" \"\"")
+            .contains("* LIST (\\Noselect) \"/\" \"\"\r\n")
+    );
+    assert!(!peer.ok("LIST \"\" \"Sent\"").contains("* LIST"));
+    assert!(peer.ok("LIST \"\" \"inb%\"").contains("INBOX"));
+    assert!(
+        peer.ok("LSUB \"\" \"*\"")
+            .contains("* LSUB (\\HasNoChildren) \"/\" INBOX")
+    );
+    assert!(
+        peer.ok("NAMESPACE")
+            .contains("* NAMESPACE ((\"\" \"/\")) NIL NIL")
+    );
+    // A failed SELECT leaves nothing selected.
+    peer.ok("SELECT INBOX");
+    assert!(peer.run("SELECT Sent").contains("NO [NONEXISTENT]"));
+    assert!(peer.run("FETCH 1 FLAGS").contains("BAD"));
+    // Mail comes by SMTP: nothing is appended, copied or moved.
+    peer.ok("SELECT INBOX");
+    peer.write(b"a APPEND INBOX {7}\r\n");
+    assert_eq!(peer.line(Duration::from_secs(10)).unwrap(), "+ Ready");
+    peer.write(b"hello\r\n\r\n");
+    assert!(peer.until("a").contains("a NO [CANNOT]"));
+    assert!(peer.run("COPY 1 Sent").contains("NO [CANNOT]"));
+}
+
+#[test]
+fn search_finds_by_flag_header_body_and_date() {
+    let scratch = Scratch::new();
+    scratch.deliver(1000, &mail("Quarterly report", "the numbers are down"));
+    scratch.deliver(2000, &mail("Lunch", "pizza at noon"));
+    scratch.deliver(3000, &mail("report two", "pizza again"));
+    let server = Running::start(&scratch, "");
+    let mut peer = server.selected();
+    peer.ok("STORE 2 +FLAGS.SILENT \\Seen");
+    for (query, expected) in [
+        ("SEARCH UNSEEN", "* SEARCH 1 3\r\n"),
+        ("SEARCH SEEN", "* SEARCH 2\r\n"),
+        ("SEARCH SUBJECT report", "* SEARCH 1 3\r\n"),
+        ("SEARCH BODY PIZZA", "* SEARCH 2 3\r\n"),
+        ("SEARCH OR SUBJECT lunch BODY down", "* SEARCH 1 2\r\n"),
+        ("SEARCH NOT SUBJECT report", "* SEARCH 2\r\n"),
+        ("SEARCH FROM ann@sender.test UNSEEN", "* SEARCH 1 3\r\n"),
+        ("SEARCH HEADER Message-ID lunch@", "* SEARCH 2\r\n"),
+        ("SEARCH SENTON 7-Feb-1994", "* SEARCH 1 2 3\r\n"),
+        ("SEARCH SENTBEFORE 7-Feb-1994", "* SEARCH\r\n"),
+        ("SEARCH SINCE 1-Jan-1971", "* SEARCH\r\n"),
+        ("SEARCH BEFORE 1-Jan-1971", "* SEARCH 1 2 3\r\n"),
+        ("SEARCH 2:3 (BODY pizza)", "* SEARCH 2 3\r\n"),
+        ("SEARCH CHARSET UTF-8 TEXT numbers", "* SEARCH 1\r\n"),
+        ("UID SEARCH UID 2:*", "* SEARCH 2 3\r\n"),
+        ("SEARCH LARGER 1", "* SEARCH 1 2 3\r\n"),
+    ] {
+        let reply = peer.ok(query);
+        assert!(reply.contains(expected), "{query}: {reply}");
+    }
+    assert!(
+        peer.run("SEARCH CHARSET KOI8-R ALL")
+            .contains("NO [BADCHARSET")
+    );
+    assert!(peer.run("SEARCH SINCE 31-Foo-1994").contains("BAD"));
+    assert!(peer.run("SEARCH").contains("BAD"));
+    assert!(peer.run("FETCH 4 FLAGS").contains("BAD"));
+    assert!(peer.run("UID FETCH 9 FLAGS").contains("OK"));
+    // Once the client enabled rev2, the answer is ESEARCH.
+    peer.ok("UNSELECT");
+    let enabled = peer.ok("ENABLE IMAP4rev2");
+    peer.ok("SELECT INBOX");
+    assert!(enabled.contains("* ENABLED IMAP4rev2"), "{enabled}");
+    let reply = peer.ok("SEARCH SUBJECT report");
+    assert!(
+        reply.contains("* ESEARCH (TAG \"t") && reply.contains("ALL 1,3"),
+        "{reply}"
+    );
+    let reply = peer.ok("UID SEARCH RETURN (COUNT MIN MAX) ALL");
+    assert!(
+        reply.contains("UID") && reply.contains("COUNT 3 MIN 1 MAX 3")
+            || reply.contains("MIN 1 MAX 3 COUNT 3"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn sections_reach_into_a_multipart_message() {
+    let scratch = Scratch::new();
+    let multipart = b"From: a@x.test\r\nSubject: parts\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=zz\r\n\r\n\
+--zz\r\nContent-Type: text/plain; charset=us-ascii\r\n\r\nhello there\r\n--zz\r\nContent-Type: application/octet-stream\r\n\
+Content-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename=a.bin\r\n\r\nAAEC\r\n--zz--\r\n";
+    scratch.deliver(1000, multipart);
+    let server = Running::start(&scratch, "");
+    let mut peer = server.selected();
+    let reply =
+        peer.ok("FETCH 1 (BODY.PEEK[1] BODY.PEEK[2.MIME] BODY.PEEK[HEADER.FIELDS (Subject)])");
+    assert!(reply.contains("BODY[1] {11}\r\nhello there"), "{reply}");
+    assert!(reply.contains("BODY[2.MIME] {"), "{reply}");
+    assert!(
+        reply.contains("Content-Disposition: attachment; filename=a.bin"),
+        "{reply}"
+    );
+    assert!(
+        reply.contains("BODY[HEADER.FIELDS (Subject)] {18}\r\nSubject: parts\r\n\r\n"),
+        "{reply}"
+    );
+    let structure = peer.ok("FETCH 1 BODYSTRUCTURE");
+    assert!(
+        structure.contains("((\"TEXT\" \"PLAIN\" (\"CHARSET\" \"us-ascii\") NIL NIL \"7BIT\" 11 1"),
+        "{structure}"
+    );
+    assert!(
+        structure.contains("\"APPLICATION\" \"OCTET-STREAM\" NIL NIL NIL \"BASE64\" 4"),
+        "{structure}"
+    );
+    assert!(
+        structure.contains("\"MIXED\" (\"BOUNDARY\" \"zz\")"),
+        "{structure}"
+    );
+    let body = peer.ok("FETCH 1 BODY");
+    assert!(
+        body.contains("\"MIXED\")") && !body.contains("BOUNDARY"),
+        "{body}"
+    );
+    assert!(peer.ok("FETCH 1 BODY.PEEK[3]").contains("BODY[3] {0}"));
+    assert!(peer.run("FETCH 1 BINARY[1]").contains("BAD"));
+}
+
+#[test]
+fn the_imapkit_client_reads_what_the_server_writes() {
+    let scratch = Scratch::new();
+    scratch.deliver(
+        1000,
+        b"Date: Mon, 7 Feb 1994 21:52:25 -0800\r\nFrom: Fred Foo <foo@example.com>\r\nTo: mary@example.net, Joe <joe@example.org>\r\n\
+Subject: afternoon meeting\r\nMessage-ID: <B27397-0100000@example.com>\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello Joe.\r\n",
+    );
+    let server = Running::start(&scratch, "");
+    let mut peer = server.implicit();
+    let mut client = Client::new(Transport::Tls, Limits::default());
+    // The greeting, then each command to its completion.
+    let take = |peer: &mut Peer, client: &mut Client, tag: Option<Tag>| -> Vec<Data> {
+        peer.write(&client.take_output());
+        let mut seen = Vec::new();
+        loop {
+            while let Some(event) = client.poll().unwrap() {
+                match event {
+                    Event::Greeting(_) if tag.is_none() => return seen,
+                    Event::Data(d) => seen.push(d),
+                    Event::Completed { tag: t, line, .. } if Some(t) == tag => {
+                        assert_eq!(line.status, Status::Ok, "{line:?}");
+                        return seen;
+                    }
+                    _ => {}
+                }
+            }
+            let bytes = peer.chunk();
+            client.receive(&bytes).unwrap();
+        }
+    };
+    take(&mut peer, &mut client, None);
+    let tag = client.login(ALICE.as_bytes(), PASSWORD.as_bytes()).unwrap();
+    take(&mut peer, &mut client, Some(tag));
+    let tag = client.select("INBOX").unwrap();
+    let selected = take(&mut peer, &mut client, Some(tag));
+    assert!(selected.contains(&Data::Exists(1)), "{selected:?}");
+    let attributes = [
+        imapkit::FetchAttribute::Uid,
+        imapkit::FetchAttribute::Flags,
+        imapkit::FetchAttribute::InternalDate,
+        imapkit::FetchAttribute::Size,
+        imapkit::FetchAttribute::Envelope,
+        imapkit::FetchAttribute::BodyStructure,
+    ];
+    let tag = client.uid_fetch("1:*", &attributes).unwrap();
+    let fetched = take(&mut peer, &mut client, Some(tag));
+    let Some(Data::Fetch { sequence: 1, items }) = fetched.first() else {
+        panic!("{fetched:?}");
+    };
+    let mut envelope = None;
+    let mut structure = None;
+    for item in items {
+        match item.data() {
+            Ok(MessageData::Envelope(e)) => envelope = Some(e),
+            Ok(MessageData::BodyStructure(b)) => structure = Some(b),
+            _ => {}
+        }
+    }
+    let envelope = envelope.expect("an envelope");
+    assert_eq!(envelope.subject.as_deref(), Some(&b"afternoon meeting"[..]));
+    assert_eq!(envelope.to.len(), 2);
+    assert_eq!(envelope.from.len(), 1);
+    assert_eq!(
+        envelope.message_id.as_deref(),
+        Some(&b"<B27397-0100000@example.com>"[..])
+    );
+    assert!(structure.is_some());
+    let tag = client.logout().unwrap();
+    peer.write(&client.take_output());
+    let _ = tag;
+}
+
+#[test]
+fn another_sessions_expunge_is_reported_with_the_right_numbers() {
+    let scratch = Scratch::new();
+    for (i, subject) in ["one", "two", "three", "four"].iter().enumerate() {
+        scratch.deliver(1000 * (i as u64 + 1), &mail(subject, subject));
+    }
+    let server = Running::start(&scratch, "");
+    let mut a = server.selected();
+    let mut b = server.selected();
+    b.ok("STORE 1 +FLAGS.SILENT \\Deleted");
+    b.ok("STORE 3 +FLAGS.SILENT \\Deleted");
+    // Each number is as it stands once the ones before it have gone: 1, then what was 3 and is now 2.
+    let expunged = b.ok("EXPUNGE");
+    assert!(
+        expunged.contains("* 1 EXPUNGE\r\n* 2 EXPUNGE\r\n"),
+        "{expunged}"
+    );
+    // `a` hears it with its next command, as RFC 9051 section 7.5.1 has it, and flags too.
+    a.ok("STORE 4 +FLAGS.SILENT \\Flagged");
+    scratch.deliver(9000, &mail("five", "five"));
+    let noop = a.ok("NOOP");
+    assert!(noop.contains("* 1 EXPUNGE\r\n* 2 EXPUNGE\r\n"), "{noop}");
+    assert!(noop.contains("* 3 EXISTS"), "{noop}");
+    // What remains is numbered afresh.
+    let fetch = a.ok("FETCH 1:3 (UID)");
+    assert!(
+        fetch.contains("* 1 FETCH (UID 2)")
+            && fetch.contains("* 2 FETCH (UID 4)")
+            && fetch.contains("* 3 FETCH (UID 5)"),
+        "{fetch}"
+    );
+    // A flag set elsewhere is reported.
+    b.ok("NOOP");
+    b.ok("UID STORE 5 +FLAGS.SILENT \\Answered");
+    let noop = a.ok("NOOP");
+    assert!(
+        noop.contains("* 3 FETCH (UID 5 FLAGS (\\Answered))"),
+        "{noop}"
+    );
+}
+
+#[test]
+fn expunge_waits_for_nobody_but_reports_a_held_maildrop() {
+    let scratch = Scratch::new();
+    let message = scratch.deliver(1000, &mail("one", "a"));
+    let store = scratch.store();
+    let server = Running::with(
+        scratch.settings(""),
+        scratch.users(),
+        Arc::new(store.clone()),
+    );
+    let mut peer = server.selected();
+    peer.ok("STORE 1 +FLAGS.SILENT \\Deleted");
+    let account = Account::new("alice", "example.org").unwrap();
+    // A session of another kind holds the maildrop: the answer is that it is in use, and nothing is lost.
+    let lock = store.lock_maildrop(&account).unwrap();
+    assert!(peer.run("EXPUNGE").contains("NO [INUSE]"));
+    assert!(peer.run("CLOSE").contains("NO [INUSE]"));
+    assert!(message.exists());
+    drop(lock);
+    assert!(peer.ok("EXPUNGE").contains("* 1 EXPUNGE"));
+    assert!(!message.exists());
+    // The lock is not held between commands.
+    assert!(store.lock_maildrop(&account).is_ok());
+}
+
+#[test]
+fn idle_reports_mail_that_arrives() {
+    let scratch = Scratch::new();
+    scratch.deliver(1000, &mail("one", "a"));
+    let server = Running::start(&scratch, "");
+    let mut peer = server.selected();
+    peer.write(b"i IDLE\r\n");
+    assert_eq!(peer.line(Duration::from_secs(10)).unwrap(), "+ idling");
+    scratch.deliver(2000, &mail("two", "b"));
+    assert_eq!(peer.line(Duration::from_secs(10)).unwrap(), "* 2 EXISTS");
+    peer.write(b"DONE\r\n");
+    assert!(peer.until("i").contains("i OK"));
+    assert!(peer.ok("FETCH 2 (UID)").contains("UID 2"));
+}
+
+#[test]
+fn a_message_that_cannot_be_sent_is_refused_and_the_session_goes_on() {
+    let scratch = Scratch::new();
+    scratch.deliver(1000, b"Subject: nul\r\n\r\na\0b\r\n");
+    scratch.deliver(2000, &mail("big", &"x".repeat(4000)));
+    let server = Running::start(&scratch, "max-message 1024\n");
+    let mut peer = server.selected();
+    assert!(peer.run("FETCH 1 BODY.PEEK[]").contains("NO [CANNOT]"));
+    assert!(peer.run("FETCH 2 BODY.PEEK[]").contains("NO [LIMIT]"));
+    // What does not need the message is still answered, and the flags of the one that was not sent are unchanged.
+    assert!(
+        peer.ok("FETCH 1:2 (FLAGS RFC822.SIZE)")
+            .contains("* 2 FETCH (FLAGS () RFC822.SIZE ")
+    );
+    peer.ok("NOOP");
+}
+
+#[test]
+fn a_wrong_line_ends_the_connection() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "");
+    let mut peer = server.implicit();
+    peer.greeting();
+    peer.write(b"a NOOP\n");
+    let text = {
+        assert!(peer.closed(Duration::from_secs(10)));
+        peer.text()
+    };
+    assert!(text.contains("* BYE"), "{text}");
+    let mut peer = server.implicit();
+    peer.greeting();
+    peer.write(&vec![b'a'; 1_300_000]);
+    assert!(peer.closed(Duration::from_secs(20)));
+    // An unknown command and an untagged line are answered, not fatal.
+    let mut peer = server.implicit();
+    peer.greeting();
+    assert!(peer.run("FROBNICATE").contains("BAD"));
+    peer.write(b"NOOP\r\n");
+    // The word is taken for a tag, and nothing follows it.
+    assert!(
+        peer.line(Duration::from_secs(5))
+            .unwrap()
+            .starts_with("NOOP BAD")
+    );
+    assert!(peer.run("NOOP").contains("OK"));
+}
+
+#[test]
+fn a_client_that_does_not_sign_in_is_closed() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "login-timeout 1\n");
+    let mut peer = server.implicit();
+    peer.greeting();
+    let line = peer.line(Duration::from_secs(10)).unwrap();
+    assert_eq!(line, "* BYE login timeout");
+    assert!(peer.closed(Duration::from_secs(5)));
+    // One that has signed in is not held to it.
+    let mut peer = server.implicit();
+    peer.greeting();
+    peer.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
+    thread::sleep(Duration::from_millis(2500));
+    peer.ok("NOOP");
+}
+
+#[test]
+fn a_silent_session_gets_a_bye_after_the_idle_time() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "idle-timeout 1\n");
+    let mut peer = server.selected();
+    let line = peer.line(Duration::from_secs(10)).unwrap();
+    assert!(line.starts_with("* BYE autologout"), "{line}");
+    assert!(peer.closed(Duration::from_secs(5)));
+}
+
+#[test]
+fn connections_are_bounded() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "max-per-peer 2\n");
+    let mut first = server.implicit();
+    first.greeting();
+    let mut second = server.clear();
+    second.greeting();
+    let mut third = server.clear();
+    let line = third.line(Duration::from_secs(10)).unwrap();
+    assert_eq!(line, "* BYE too many connections");
+    drop(first);
+}
+
+#[test]
+fn the_server_does_not_start_without_passwords_or_with_a_bad_certificate() {
+    struct Tokens;
+    impl Identity for Tokens {
+        fn mechanisms(&self) -> Mechanisms {
+            Mechanisms {
+                password: false,
+                scram: &[],
+                token: true,
+            }
+        }
+        fn check_password(&self, _: &str, _: &[u8]) -> Verdict {
+            Verdict::Refused
+        }
+    }
+    let scratch = Scratch::new();
+    let settings = scratch.settings("");
+    let result = Host::bind(settings, Arc::new(Tokens), Arc::new(scratch.store()));
+    assert!(matches!(result, Err(StartError::NoPasswords)));
+    let text = scratch.settings("").tls_key.display().to_string();
+    let broken = Settings::parse(&format!(
+        "tls-certificate {text}\ntls-key {text}\nusers u\nstore s\nstate t\n"
+    ))
+    .unwrap();
+    let result = Host::bind(broken, scratch.users(), Arc::new(scratch.store()));
+    assert!(matches!(result, Err(StartError::Tls(_))));
+}
+
+#[test]
+fn the_settings_are_read_strictly_and_listen_on_loopback_by_default() {
+    let base = "tls-certificate c\ntls-key k\nusers u\nstore s\nstate t\n";
+    let settings = Settings::parse(base).unwrap();
+    assert_eq!(
+        settings.listen_tls,
+        ["127.0.0.1:993".parse::<SocketAddr>().unwrap()]
+    );
+    assert_eq!(settings.listen.len(), 0);
+    assert_eq!(settings.idle_timeout, Duration::from_secs(1800));
+    assert_eq!(settings.login_timeout, Duration::from_secs(60));
+    assert_eq!(settings.auth_failures, 3);
+    let bad = |extra: &str| Settings::parse(&format!("{base}{extra}")).unwrap_err();
+    assert_eq!(bad("nonsense 1\n").reason, "an unknown key");
+    assert_eq!(
+        bad("idle-timeout 0\n").reason,
+        "a number out of range, or not a number"
+    );
+    assert_eq!(
+        bad("idle-timeout 5\nidle-timeout 6\n").reason,
+        "a key given twice"
+    );
+    assert_eq!(
+        bad("allow-cleartext-auth maybe\n").reason,
+        "neither on nor off"
+    );
+    assert_eq!(bad("utf8 on\n").reason, "an unknown key");
+    assert_eq!(
+        bad("max-message 10\n").reason,
+        "a number out of range, or not a number"
+    );
+    assert_eq!(bad("listen 127.0.0.1:143\nlisten 127.0.0.1:143\n").line, 7);
+    assert_eq!(bad("listen elsewhere\n").line, 6);
+    let missing = Settings::parse("tls-key k\nusers u\nstore s\nstate t\n").unwrap_err();
+    assert_eq!((missing.line, missing.reason), (0, "no tls-certificate"));
+    // A password is never in a message about the file.
+    assert!(!bad("listen hunter2\n").to_string().contains("hunter2"));
+}
+
+#[test]
+fn stopping_the_server_says_bye() {
+    let scratch = Scratch::new();
+    scratch.deliver(1000, &mail("one", "a"));
+    let mut server = Running::start(&scratch, "");
+    let mut peer = server.selected();
+    peer.ok("STORE 1 +FLAGS.SILENT \\Deleted");
+    server.halt();
+    assert!(peer.text().contains("* BYE") || peer.closed(Duration::from_secs(5)));
+    // A session that is stopped removes nothing.
+    assert_eq!(scratch.mailbox().read_dir().unwrap().count(), 1);
+}
