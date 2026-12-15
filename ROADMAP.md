@@ -10,7 +10,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 6 | 0 |
-| M5 | A server host: `imapkit-server` | 21 | 0 |
+| M5 | A server host: `imapkit-server` | 30 | 0 |
 
 ## Order across the mail family
 
@@ -159,6 +159,15 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). One mailbox, INB
 | [ok] | `imap.host.connections`: Connections per peer are bounded and the refusal is a BYE. | RFC 9051 §7.1.5 | `crates/imapkit-server/tests/server.rs::connections_are_bounded` |
 | [ok] | `imap.host.settings`: The settings file is read strictly and listens on loopback by default. | RFC 8314 §3.2 | `crates/imapkit-server/tests/server.rs::the_settings_are_read_strictly_and_listen_on_loopback_by_default` |
 | [ok] | `imap.host.sets`: Sequence sets are read within bounds and written back as ranges. | RFC 9051 §9 | `crates/imapkit-server/src/sets.rs::sets_are_read_and_matched` |
+| [ok] | `imap.host.failures`: a connection is closed after its failed sign-ins, an account at an address is slowed, and no password is refused for the failures of others. | RFC 9051 §11.5 | `crates/imapkit-server/tests/server.rs::failed_sign_ins_slow_an_account_and_close_a_connection_but_refuse_nobody` |
+| [ok] | `imap.host.failure-isolation`: the failures of one account at an address do not slow another account or address. | RFC 9051 §11.5 | `crates/imapkit-server/src/guard.rs::the_failures_of_one_account_do_not_slow_another_at_the_same_address` |
+| [ok] | `imap.host.failure-bound`: no attempt is refused and no wait passes its bound. | RFC 9051 §11.5 | `crates/imapkit-server/src/guard.rs::nothing_is_refused_however_many_fail_and_a_wait_is_bounded` |
+| [ok] | `imap.host.failure-address`: an address that fails across many accounts is slowed as a whole. | RFC 9051 §11.5 | `crates/imapkit-server/src/guard.rs::an_address_that_fails_across_many_accounts_is_slowed_as_a_whole` |
+| [ok] | `imap.host.accounts`: the (address, account) pairs remembered are bounded. | AGENTS.md invariant 4 | `crates/imapkit-server/src/guard.rs::the_accounts_remembered_are_bounded` |
+| [ok] | `imap.host.stalled-login`: a client that reads nothing does not hold its slot past the login timeout. | AGENTS.md invariant 4 | `crates/imapkit-server/tests/server.rs::a_client_that_reads_nothing_does_not_hold_its_slot_past_the_login_timeout` |
+| [ok] | `imap.host.stalled-idle`: a signed-in client that reads nothing does not hold its slot past the idle timeout. | AGENTS.md invariant 4 | `crates/imapkit-server/tests/server.rs::a_signed_in_client_that_reads_nothing_does_not_hold_its_slot_past_the_idle_timeout` |
+| [ok] | `imap.host.log`: a closed standard error is no panic. | AGENTS.md invariant 4 | `crates/imapkit-server/src/log.rs::a_closed_standard_error_is_not_a_panic` |
+| [ok] | `imap.host.log-limit`: a burst of log lines passes and the rest is counted. | AGENTS.md invariant 4 | `crates/imapkit-server/src/log.rs::a_burst_passes_and_the_rest_is_counted_until_the_interval_is_over` |
 
 ## Open owner decisions
 
@@ -175,7 +184,7 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). One mailbox, INB
   socket. `imapkit-server` is a separate crate of the workspace (`std`, threads, `TcpListener`), as `pop3kit-server` is
   in its workspace; the `imapkit` crate still opens none. Recommendation: keep it so, or move the host out into its
   own repository if the invariant is read to cover the whole workspace. `AGENTS.md` was not edited.
-- **D6. Host defaults and copies.** `guard.rs` and `tls.rs` are copies of those of `pop3kit-server`; the limits are
+- **D6. Host defaults and copies.** `guard.rs` and `tls.rs` began as copies of those of `pop3kit-server`, and `guard.rs` has since taken its sign-in delays and `log.rs` its logging (2026-12-15); the limits are
   its limits (3 failures, 10 per window, 100 connections, 10 per peer, 60 s to sign in), except idle-timeout (1800 s,
   as RFC 9051 section 5.4 asks) and the two new settings `poll-interval` (5 s) and `max-message` (32 MiB; a message is
   read whole into memory, so this bounds a connection). Recommendation: lift the guard and TLS glue into one shared crate

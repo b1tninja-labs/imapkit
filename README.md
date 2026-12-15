@@ -113,9 +113,17 @@ The settings file is lines of `key value`; `#` starts a comment; an unknown or r
 | `poll-interval` | Seconds between looks at the store during `IDLE` | 5 |
 | `max-message` | Largest message sent, in octets (a message is read whole) | 33554432 |
 | `auth-failures` | Failed sign-ins before the connection is closed | 3 |
-| `auth-failures-per-window`, `window` | Failures per peer per window of seconds | 10, 3600 |
+| `auth-failures-per-window`, `window` | Failures of one account from one address per window of seconds, before its attempts are slowed (see below) | 10, 3600 |
 | `max-connections`, `max-per-peer` | Connection limits | 100, 10 |
 | `max-messages` | Messages listed per mailbox | 20000 |
+
+Failed sign-ins slow, and refuse nothing: after `auth-failures-per-window` failures of one account from one address,
+that account's `LOGIN` and `AUTHENTICATE` attempts from there wait 1 s, 2 s, 4 s ... up to 30 s each (never more than
+half the login timeout), and ten times as many across accounts slow every attempt from the address (an IPv6 /64 counts
+as one). A correct password waits like a wrong one, so nobody behind a shared address is locked out by another's
+guesses, and the delay is bounded by the window, 50000 remembered (address, account) pairs and the cap. A connection
+is closed after `auth-failures` failures. A client that stops reading is cut off at the login or idle deadline, and
+what a client can make the server log is rate-limited.
 
 Before TLS the server announces `STARTTLS` and `LOGINDISABLED`, and `AUTHENTICATE` and `LOGIN` answer
 `NO [PRIVACYREQUIRED]`. `\Deleted` messages stay in the store until `EXPUNGE` or `CLOSE`, which remove them while
