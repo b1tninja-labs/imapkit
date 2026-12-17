@@ -35,6 +35,10 @@ const ADDRESS_FACTOR: u32 = 10;
 const FIRST_DELAY: Duration = Duration::from_secs(1);
 /// The doublings after which the wait stays as it is.
 const DOUBLINGS: u32 = 5;
+/// The part of the pairs, as one over, that is made room for at once when the table is full.
+const EVICT_FRACTION: usize = 16;
+/// How many failure counts are told apart when choosing what to forget.
+const LEVELS: usize = 65;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Bounds {
@@ -103,6 +107,52 @@ struct Table {
     open: usize,
     peers: HashMap<IpAddr, Peer>,
     accounts: HashMap<(IpAddr, u64), Throttle>,
+    /// Full passes over `accounts` made to find room, which tests count.
+    #[cfg(test)]
+    scans: u32,
+}
+
+impl Table {
+    /// Room for one more pair. A table that is full is cleared of the pairs whose failures are forgotten, and when
+    /// that frees fewer than a sixteenth of it, of the pairs with the fewest failures, which have cost their peers
+    /// least, up to a sixteenth of it. So the passes over the whole table, which hold the lock, come once for every
+    /// few thousand new names however many are tried, and not once for each.
+    fn make_room(&mut self, now: Instant, bounds: &Bounds) {
+        if self.accounts.len() < bounds.accounts {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.scans += 1;
+        }
+        let batch = (bounds.accounts / EVICT_FRACTION).max(1);
+        self.accounts.retain(|_, t| t.current(now, bounds.window));
+        let free = bounds.accounts.saturating_sub(self.accounts.len());
+        if free >= batch {
+            return;
+        }
+        let need = batch - free;
+        // The failures, counted in buckets of one each up to the last, which is for the rest.
+        let bucket = |t: &Throttle| (t.failures as usize).min(LEVELS - 1);
+        let mut counts = [0_usize; LEVELS];
+        for t in self.accounts.values() {
+            counts[bucket(t)] += 1;
+        }
+        let (mut level, mut below) = (0, 0);
+        while level < LEVELS - 1 && below + counts[level] < need {
+            below += counts[level];
+            level += 1;
+        }
+        let mut quota = need - below;
+        self.accounts.retain(|_, t| match bucket(t).cmp(&level) {
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal if quota > 0 => {
+                quota -= 1;
+                false
+            }
+            _ => true,
+        });
+    }
 }
 
 #[derive(Debug)]
@@ -208,19 +258,8 @@ impl Permit {
             start = start.max(peer.failures.reserve(now, &bounds, free));
         }
         let pair = (self.key, name);
-        if !table.accounts.contains_key(&pair) && table.accounts.len() >= bounds.accounts {
-            table.accounts.retain(|_, t| t.current(now, bounds.window));
-            if table.accounts.len() >= bounds.accounts {
-                // The pair with the fewest failures is the one that has cost the peer least.
-                let least = table
-                    .accounts
-                    .iter()
-                    .min_by_key(|(_, t)| t.failures)
-                    .map(|(k, _)| *k);
-                if let Some(least) = least {
-                    table.accounts.remove(&least);
-                }
-            }
+        if !table.accounts.contains_key(&pair) {
+            table.make_room(now, &bounds);
         }
         let throttle = table.accounts.entry(pair).or_insert(Throttle::new(now));
         start = start.max(throttle.reserve(now, &bounds, bounds.failures));
@@ -332,6 +371,28 @@ mod tests {
         // The right password of anyone waits at most that long, now and at the end of the window.
         assert!(permit.attempt("dave", now).wait <= bounds().max_delay);
         assert_eq!(permit.attempt("dave", now + secs(60)).wait, Duration::ZERO);
+    }
+
+    #[test]
+    fn making_room_is_amortised_and_keeps_what_failed_most() {
+        let guard = Guard::new(Bounds {
+            accounts: 160,
+            ..bounds()
+        });
+        let now = Instant::now();
+        let permit = guard.connect(ip("192.0.2.1"), now).unwrap();
+        for _ in 0..5 {
+            let _ = permit.attempt("alice", now);
+        }
+        for i in 0..2000 {
+            let _ = permit.attempt(&format!("name{i}"), now);
+            assert!(guard.table().accounts.len() <= 160);
+        }
+        // A sixteenth is made room for at once, so there is a pass for each ten new names, not for each.
+        let scans = guard.table().scans;
+        assert!((1..=2000 / 10 + 1).contains(&scans), "{scans}");
+        // The one that failed most is still known.
+        assert!(permit.attempt("alice", now).wait > Duration::ZERO);
     }
 
     #[test]
