@@ -1479,8 +1479,13 @@ struct Spy {
     before_lock: Mutex<Option<Hook>>,
     on_open: Mutex<Option<Counter>>,
     on_update: Mutex<Option<Counter>>,
+    /// Run at each call of `update_flags_many`, with the number of the call.
+    on_batch: Mutex<Option<Counter>>,
     opens: AtomicUsize,
     updates: AtomicUsize,
+    /// Calls of `update_flags_many`, and the changes they carried.
+    batches: AtomicUsize,
+    batch_changes: AtomicUsize,
     single_removes: Arc<AtomicUsize>,
     batch_removes: Arc<AtomicUsize>,
     batch_ids: Arc<AtomicUsize>,
@@ -1493,8 +1498,11 @@ impl Spy {
             before_lock: Mutex::new(None),
             on_open: Mutex::new(None),
             on_update: Mutex::new(None),
+            on_batch: Mutex::new(None),
             opens: AtomicUsize::new(0),
             updates: AtomicUsize::new(0),
+            batches: AtomicUsize::new(0),
+            batch_changes: AtomicUsize::new(0),
             single_removes: Arc::default(),
             batch_removes: Arc::default(),
             batch_ids: Arc::default(),
@@ -1565,6 +1573,22 @@ impl MailStore for Spy {
             hook(nth);
         }
         self.inner.update_flags(account, id, add, remove)
+    }
+
+    fn update_flags_many(
+        &self,
+        account: &Account,
+        changes: &[(MessageId, Flags, Flags)],
+    ) -> Result<Vec<Result<Flags, StoreError>>, StoreError> {
+        let nth = self.batches.fetch_add(1, Ordering::SeqCst) + 1;
+        self.batch_changes
+            .fetch_add(changes.len(), Ordering::SeqCst);
+        let hook = self.on_batch.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(nth);
+        }
+        // The inner store's own batch, so that what is tried is the one state read and save, not a loop here.
+        self.inner.update_flags_many(account, changes)
     }
 
     fn move_to(
@@ -1691,8 +1715,18 @@ fn a_stop_ends_a_long_command_between_messages() {
                 stop.stop();
             }
         });
+        // A `STORE` is by batches, of which the second is where the stop comes.
+        let at_second: Counter = {
+            let stop = server.stop.clone();
+            Arc::new(move |nth| {
+                if nth == 2 {
+                    stop.stop();
+                }
+            })
+        };
         *spy.on_open.lock().unwrap() = Some(at_three.clone());
         *spy.on_update.lock().unwrap() = Some(at_three);
+        *spy.on_batch.lock().unwrap() = Some(at_second);
         peer.write(format!("x {command}\r\n").as_bytes());
         let text = wait_for_bye(&mut peer);
         assert!(
@@ -1701,10 +1735,35 @@ fn a_stop_ends_a_long_command_between_messages() {
         );
         assert!(!text.contains("x OK"), "{command}: {text}");
         let calls = spy.opens.load(Ordering::SeqCst) + spy.updates.load(Ordering::SeqCst);
-        // STORE goes by chunks of 64, and the chunk it had begun is finished.
-        let most = if command.starts_with("STORE") { 70 } else { 10 };
-        assert!(calls < most, "{command}: {calls} calls");
+        assert!(calls < 10, "{command}: {calls} calls");
+        // STORE goes by chunks of 64, and the chunk it had begun is finished: the third is never begun.
+        let batches = spy.batches.load(Ordering::SeqCst);
+        assert!(batches <= 2, "{command}: {batches} batches");
     }
+}
+
+/// `STORE` hands the store a chunk at a time, one call for each, and not one call for each message: a store that saves
+/// its state for every change saves it once for a chunk.
+#[test]
+fn store_changes_a_chunk_of_messages_in_one_call_of_the_store() {
+    const MESSAGES: u64 = 150;
+    let scratch = Scratch::new();
+    for n in 1..=MESSAGES {
+        scratch.deliver(1000 * n, &mail(&format!("m{n}"), "text"));
+    }
+    let (_server, spy, mut peer) = watched(&scratch, "");
+    let reply = peer.ok("STORE 1:* +FLAGS (\\Flagged)");
+    assert_eq!(reply.matches("(\\Flagged)").count(), 150, "{reply}");
+    // Chunks of 64, 64 and 22; no call for a single message.
+    assert_eq!(spy.batches.load(Ordering::SeqCst), 3);
+    assert_eq!(spy.batch_changes.load(Ordering::SeqCst), 150);
+    assert_eq!(spy.updates.load(Ordering::SeqCst), 0);
+    // The store has them, and the session knows what it did not hear about from others.
+    let reply = peer.ok("UID STORE 1:* -FLAGS.SILENT (\\Flagged)");
+    assert_eq!(reply.matches("* ").count(), 150, "{reply}");
+    assert_eq!(spy.batches.load(Ordering::SeqCst), 6);
+    let flags = peer.ok("FETCH 1:* FLAGS");
+    assert!(!flags.contains("Flagged"), "{flags}");
 }
 
 /// A stop reaches `EXPUNGE` before it removes anything.

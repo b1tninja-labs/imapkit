@@ -1284,16 +1284,13 @@ impl Connection<'_> {
             _ => (Flags::NONE, wanted),
         };
         let account = self.who()?;
-        // A chunk at a time, with a look at the clock and the stop flag between chunks. Each chunk is one call of
-        // `change_flags`, which is the one place that talks to the store: a batch call there serves a whole chunk.
+        // A chunk at a time, with a look at the clock and the stop flag between chunks. Each chunk is one batch call
+        // of the store, so that a store that saves its state for every change saves it once for a chunk.
         for chunk in indices.chunks(STORE_CHUNK) {
             if let Some(next) = self.interrupted() {
                 return Ok(next);
             }
-            let changed = match self.change_flags(&account, chunk, add, remove) {
-                Ok(changed) => changed,
-                Err(e) => return self.failed(e),
-            };
+            let (changed, failure) = self.change_flags(&account, chunk, add, remove);
             for (index, entry, flags) in changed {
                 if !silent || by_uid {
                     let mut items = Vec::new();
@@ -1309,49 +1306,64 @@ impl Connection<'_> {
                     }
                 }
             }
+            if let Some(e) = failure {
+                return self.failed(e);
+            }
         }
         self.ok("STORE completed")
     }
 
     /// Set and clear flags of the messages at `indices` of the selected mailbox, and say what each has then, in
-    /// order. A message another session removed is left out. This is the only call of the store that changes
-    /// flags for `STORE`.
+    /// order. A message another session removed is left out. All of them are one call of
+    /// [`update_flags_many`](mxkit_host::MailStore::update_flags_many), which a store with a cost for each change
+    /// takes once. This is the only call of the store that changes flags for `STORE`.
+    ///
+    /// What was changed comes back with the error that stopped the rest, if one did: a message the store changed
+    /// is the client's to be told of.
     fn change_flags(
         &mut self,
         account: &Account,
         indices: &[usize],
         add: Flags,
         remove: Flags,
-    ) -> Result<Vec<(usize, Entry, Flags)>, StoreError> {
-        let mut changed = Vec::with_capacity(indices.len());
-        for &index in indices {
-            let Some(entry) = self
-                .selected
-                .as_ref()
-                .and_then(|s| s.entries.get(index))
-                .copied()
-            else {
-                continue;
-            };
-            let flags = match self
-                .shared
-                .store
-                .update_flags(account, entry.id, add, remove)
-            {
-                Ok(flags) => flags,
-                Err(StoreError::NoSuchMessage) => continue,
-                Err(e) => return Err(e),
-            };
-            if let Some(e) = self
-                .selected
-                .as_mut()
-                .and_then(|s| s.entries.get_mut(index))
-            {
-                e.flags = flags;
+    ) -> (Vec<(usize, Entry, Flags)>, Option<StoreError>) {
+        let wanted: Vec<(usize, Entry)> = indices
+            .iter()
+            .filter_map(|&index| {
+                let entry = self.selected.as_ref()?.entries.get(index).copied()?;
+                Some((index, entry))
+            })
+            .collect();
+        let batch: Vec<(MessageId, Flags, Flags)> = wanted
+            .iter()
+            .map(|(_, entry)| (entry.id, add, remove))
+            .collect();
+        let answers = match self.shared.store.update_flags_many(account, &batch) {
+            Ok(answers) if answers.len() == batch.len() => answers,
+            // A store that answers for fewer or more than it was asked about is not to be believed.
+            Ok(_) => return (Vec::new(), Some(StoreError::CorruptState)),
+            // Then none of it is to be taken as done.
+            Err(e) => return (Vec::new(), Some(e)),
+        };
+        let mut changed = Vec::with_capacity(wanted.len());
+        let mut failure = None;
+        for ((index, entry), answer) in wanted.into_iter().zip(answers) {
+            match answer {
+                Ok(flags) => {
+                    if let Some(e) = self
+                        .selected
+                        .as_mut()
+                        .and_then(|s| s.entries.get_mut(index))
+                    {
+                        e.flags = flags;
+                    }
+                    changed.push((index, entry, flags));
+                }
+                Err(StoreError::NoSuchMessage) => {}
+                Err(e) => failure = failure.or(Some(e)),
             }
-            changed.push((index, entry, flags));
         }
-        Ok(changed)
+        (changed, failure)
     }
 
     fn search(&mut self, tag: &str, args: &[Value], by_uid: bool) -> io::Result<Next> {

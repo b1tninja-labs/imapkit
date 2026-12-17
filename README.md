@@ -133,7 +133,8 @@ with `NO [LIMIT]` or, when a NUL was the cause, `NO [CANNOT]`. A `SEARCH` text m
 (`NO [LIMIT]` above that). `FETCH`, `SEARCH`, `STORE` and `EXPUNGE` look at the stop flag and the idle (or sign-in)
 deadline between messages, which is measured from the last octet the client sent, and end the session with `BYE`
 when it has passed. `EXPUNGE`, `UID EXPUNGE` and `CLOSE` take the maildrop lock first, read the flags again under
-it and remove only what is still `\Deleted`, in one call of the store.
+it and remove only what is still `\Deleted`, in one call of the store. `STORE` changes flags 64 messages at a time, each chunk one batch call of the store (`update_flags_many`), so a store
+that saves its state for every change saves it once for a chunk.
 
 Before TLS the server announces `STARTTLS` and `LOGINDISABLED`, and `AUTHENTICATE` and `LOGIN` answer
 `NO [PRIVACYREQUIRED]`. `\Deleted` messages stay in the store until `EXPUNGE` or `CLOSE`, which remove them while
