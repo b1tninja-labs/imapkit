@@ -1209,7 +1209,7 @@ fn failed_sign_ins_slow_an_account_and_close_a_connection_but_refuse_nobody() {
     let mut peer = server.clear();
     peer.greeting();
     assert!(
-        peer.run(&format!("LOGIN {ALICE} wrong"))
+        peer.run(&format!("LOGIN {ALICE} wrong-again"))
             .contains("NO [AUTHENTICATIONFAILED]")
     );
     // Now alice is made to wait, and the right password is looked at all the same, under its own tag.
@@ -1233,15 +1233,168 @@ fn a_correct_password_is_not_lost_to_the_login_timeout_for_a_throttle() {
     let mut peer = server.clear();
     peer.greeting();
     let start = Instant::now();
-    for _ in 0..4 {
+    // Different wrong passwords: a repeat of one would not be counted.
+    for i in 0..4 {
         assert!(
-            peer.run(&format!("LOGIN {ALICE} wrong"))
+            peer.run(&format!("LOGIN {ALICE} wrong{i}"))
                 .contains("NO [AUTHENTICATIONFAILED]")
         );
     }
     let reply = peer.run(&format!("LOGIN {ALICE} {PASSWORD}"));
     assert!(reply.contains(" OK"), "{reply}");
     assert!(start.elapsed() > Duration::from_secs(4));
+}
+
+/// One `LOGIN` with `password`, and how long it took to be answered.
+fn timed_login(peer: &mut Peer, password: &str) -> (String, Duration) {
+    let start = Instant::now();
+    let reply = peer.run(&format!("LOGIN {ALICE} {password}"));
+    (reply, start.elapsed())
+}
+
+/// A wrong password tried again and again is one failure, not many; different wrong passwords are many; the right
+/// one is looked at all the same, and nothing is ever refused.
+#[test]
+fn a_repeated_wrong_password_does_not_escalate_but_different_ones_do() {
+    let scratch = Scratch::new();
+    // One failure is free. The connection is not closed for failures before the sixteenth.
+    let server = Running::start(
+        &scratch,
+        "auth-failures 100\nauth-failures-per-window 1\nallow-cleartext-auth on\n",
+    );
+    let mut peer = server.clear();
+    peer.greeting();
+    let start = Instant::now();
+    for _ in 0..8 {
+        let reply = peer.run(&format!("LOGIN {ALICE} wrong"));
+        assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+    }
+    // Eight failures with one password. Counted one by one they would be told to wait 1, 3, 7 ... s.
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+    // Different passwords are different guesses: the second of them waits a second.
+    let mut longest = Duration::ZERO;
+    for i in 0..2 {
+        let (reply, took) = timed_login(&mut peer, &format!("guess{i}"));
+        assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+        longest = longest.max(took);
+    }
+    assert!(longest >= Duration::from_millis(900), "{longest:?}");
+    // Nothing was refused: the right password is looked at, after its wait, and the repeat of the wrong one is
+    // answered as it always was.
+    let (reply, took) = timed_login(&mut peer, PASSWORD);
+    assert!(reply.contains(" OK"), "{reply}");
+    assert!(took < Duration::from_secs(11), "{took:?}");
+}
+
+/// However many fail, one wait is at most the cap, which is half the login timeout when that is less than 15 s, and
+/// the right password signs in after it.
+#[test]
+fn no_wait_passes_the_cap_and_the_right_password_is_always_taken() {
+    let scratch = Scratch::new();
+    // The cap is 2 s here (half of 4 s).
+    let server = Running::start(
+        &scratch,
+        "login-timeout 4\nauth-failures 100\nauth-failures-per-window 1\nallow-cleartext-auth on\n",
+    );
+    let mut peer = server.clear();
+    peer.greeting();
+    for i in 0..5 {
+        let (reply, took) = timed_login(&mut peer, &format!("guess{i}"));
+        assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+        // A little over the cap for the tick of the wait and the check of the password.
+        assert!(took < Duration::from_millis(3500), "{i}: {took:?}");
+    }
+    // A second connection, queued behind the first one's failures at once, is no longer than the cap either.
+    let mut second = server.clear();
+    second.greeting();
+    let (reply, took) = timed_login(&mut second, PASSWORD);
+    assert!(reply.contains(" OK"), "{reply}");
+    assert!(took < Duration::from_millis(3500), "{took:?}");
+    assert!(took >= Duration::from_millis(1500), "{took:?}");
+}
+
+/// A trusted network is not delayed and not counted, however many fail, and others at the same server are.
+#[test]
+fn trusted_networks_are_exempt_from_the_delay() {
+    let scratch = Scratch::new();
+    let trusted = "trusted-networks 10.0.0.0/8, 127.0.0.0/8 ::1\nauth-failures 100\nauth-failures-per-window 1\nallow-cleartext-auth on\n";
+    let server = Running::start(&scratch, trusted);
+    let mut peer = server.clear();
+    peer.greeting();
+    let start = Instant::now();
+    for i in 0..8 {
+        let reply = peer.run(&format!("LOGIN {ALICE} guess{i}"));
+        assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+    }
+    let (reply, _) = timed_login(&mut peer, PASSWORD);
+    assert!(reply.contains(" OK"), "{reply}");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        start.elapsed()
+    );
+
+    // The same failures from a network that is not trusted are slowed (loopback is not in this list).
+    let scratch = Scratch::new();
+    let server = Running::start(
+        &scratch,
+        "trusted-networks 10.0.0.0/8 2001:db8::/32\nauth-failures 100\nauth-failures-per-window 1\nallow-cleartext-auth on\n",
+    );
+    let mut peer = server.clear();
+    peer.greeting();
+    let start = Instant::now();
+    for i in 0..4 {
+        let reply = peer.run(&format!("LOGIN {ALICE} guess{i}"));
+        assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+    }
+    assert!(
+        start.elapsed() >= Duration::from_millis(2500),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn trusted_networks_are_checked_when_the_settings_are_read() {
+    let base = "tls-certificate c\ntls-key k\nusers u\nstore s\nstate t\n";
+    let bad =
+        |value: &str| Settings::parse(&format!("{base}trusted-networks {value}\n")).unwrap_err();
+    assert!(
+        Settings::parse(&format!(
+            "{base}trusted-networks 10.0.0.0/8, 2001:db8::/32 ::1\n"
+        ))
+        .is_ok()
+    );
+    for value in [
+        "10.0.0.0/33",
+        "10.0.0.0/",
+        "mail.example.org",
+        "10.0.0.0/8 nonsense",
+        "2001:db8::/129",
+        "::ffff:10.0.0.0/64",
+    ] {
+        let error = bad(value);
+        assert_eq!(error.line, 6, "{value}");
+        let shown = error.to_string();
+        assert!(
+            !shown.contains("10.0.0") && !shown.contains("example"),
+            "{shown}"
+        );
+    }
+    // Twice is an error as for every key, and an empty list is no list.
+    assert_eq!(
+        Settings::parse(&format!(
+            "{base}trusted-networks ::1\ntrusted-networks ::1\n"
+        ))
+        .unwrap_err()
+        .reason,
+        "a key given twice"
+    );
+    assert!(Settings::parse(&format!("{base}trusted-networks ,\n")).is_err());
 }
 
 /// Pipeline `CAPABILITY` and read nothing, until the server can take no more.

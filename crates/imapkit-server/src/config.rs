@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use mxkit_host::MAX_MESSAGES_CEILING;
 
+use crate::cidr::{self, Cidr};
+
 /// Longest configuration file.
 pub const MAX_SETTINGS: u64 = 1 << 20;
 /// Most addresses of one kind.
@@ -52,6 +54,10 @@ pub struct Settings {
     pub auth_failures_per_window: u32,
     /// The span of the above.
     pub window: Duration,
+    /// Networks whose connections are neither delayed nor counted for failed sign-ins: a webmail or proxy that the
+    /// owner controls. Behind a reverse proxy every client appears as the proxy, so trusting the proxy's address
+    /// trusts every client of it.
+    pub(crate) trusted_networks: Vec<Cidr>,
     /// Most messages of a maildrop served in one session.
     pub max_messages: usize,
     /// How often a session in `IDLE` looks at the store for changes made by others.
@@ -138,10 +144,11 @@ impl Settings {
     /// | `max-connections` | 1 to 10000 | 100 |
     /// | `max-per-peer` | 1 to 10000 | 10 |
     /// | `idle-timeout` | seconds, 1 to 86400; RFC 9051 section 5.4 asks for at least 1800 | 1800 |
-    /// | `login-timeout` | seconds from connecting to signing in, 1 to 3600 | 60 |
+    /// | `login-timeout` | seconds from connecting to signing in, 1 to 3600; the waits the server imposes are not counted | 60 |
     /// | `auth-failures` | failed sign-ins on one connection, 1 to 100 | 3 |
-    /// | `auth-failures-per-window` | failed sign-ins of one account from one address before its attempts wait 1, 2, 4 ... at most 30 seconds each (or half the login timeout); ten times as many from one address slow all of its attempts; no password is refused; 1 to 100000 | 10 |
+    /// | `auth-failures-per-window` | failed sign-ins of one account from one address before its attempts wait 1, 2, 4 ... at most 15 seconds each (or half the login timeout); a repeat of a wrong password among the last 10 of that account and address is not counted; ten times as many from one address slow all of its attempts; no password is refused; 1 to 100000 | 10 |
     /// | `window` | seconds, 1 to 2592000 | 3600 |
+    /// | `trusted-networks` | CIDR blocks, IPv4 or IPv6, separated by commas or spaces, up to 64: connections from them are neither delayed nor counted for failed sign-ins. Behind a reverse proxy every client appears as the proxy, so a trusted proxy trusts all its clients, as `allow-cleartext-auth` does | none |
     /// | `max-messages` | 1 to 200000 | 20000 |
     /// | `poll-interval` | seconds between looks at the store during `IDLE`, 1 to 3600 | 5 |
     /// | `max-message` | octets, 1024 to 1073741824: the largest message read into memory to be fetched or searched | 33554432 |
@@ -201,6 +208,7 @@ impl Default for Draft {
                 auth_failures: 3,
                 auth_failures_per_window: 10,
                 window: Duration::from_secs(3600),
+                trusted_networks: Vec::new(),
                 max_messages: 20_000,
                 poll_interval: Duration::from_secs(5),
                 max_message: 32 << 20,
@@ -230,6 +238,7 @@ impl Draft {
                 s.auth_failures_per_window = number(value, &(1..=100_000))?;
             }
             "window" => s.window = Duration::from_secs(number(value, &(1..=2_592_000))?),
+            "trusted-networks" => s.trusted_networks = cidr::parse_list(value)?,
             "max-messages" => s.max_messages = number(value, &(1..=MAX_MESSAGES_CEILING))?,
             "poll-interval" => s.poll_interval = Duration::from_secs(number(value, &(1..=3600))?),
             "max-message" => s.max_message = number(value, &(1024..=(1 << 30)))?,

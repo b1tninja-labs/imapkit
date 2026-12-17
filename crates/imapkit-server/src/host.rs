@@ -114,17 +114,20 @@ impl Host {
                 listeners.push((listener, implicit_tls));
             }
         }
-        let guard = Guard::new(Bounds {
-            connections: settings.max_connections,
-            per_peer: settings.max_per_peer,
-            failures: settings.auth_failures_per_window,
-            window: settings.window,
-            // Never fewer than can be connected at once.
-            capacity: CAPACITY.max(settings.max_connections),
-            accounts: ACCOUNTS,
-            // A wait must leave the login time to sign in in.
-            max_delay: MAX_DELAY.min(settings.login_timeout / 2),
-        });
+        let guard = Guard::trusting(
+            Bounds {
+                connections: settings.max_connections,
+                per_peer: settings.max_per_peer,
+                failures: settings.auth_failures_per_window,
+                window: settings.window,
+                // Never fewer than can be connected at once.
+                capacity: CAPACITY.max(settings.max_connections),
+                accounts: ACCOUNTS,
+                // A wait must leave the login time to sign in in.
+                max_delay: MAX_DELAY.min(settings.login_timeout / 2),
+            },
+            settings.trusted_networks.clone(),
+        );
         let shared = Arc::new(Shared {
             settings,
             identity,

@@ -667,7 +667,7 @@ impl Connection<'_> {
         // not taken out of the time to sign in, so that a correct password is not lost to the login timeout for
         // the throttle's sake. What that adds up to is bounded: each wait is at most the guard's bound, and a
         // connection that keeps failing is closed after `auth_failures`.
-        let attempt = self.permit.attempt(name, Instant::now());
+        let attempt = self.permit.attempt(name, password, Instant::now());
         self.waited = self.waited.saturating_add(attempt.wait);
         if let Some(over) = self.pause(attempt.wait) {
             if let Expiry::Bye(text) = over {
@@ -681,7 +681,7 @@ impl Connection<'_> {
             Verdict::Accepted(account)
                 if authzid.is_none_or(|z| account_of(z).as_ref() == Some(&account)) =>
             {
-                self.permit.succeeded(&attempt);
+                self.permit.succeeded(&attempt, Instant::now());
                 log::limited(
                     log::Kind::SignedIn,
                     format_args!("{account} signed in from {}", self.peer.ip()),
@@ -703,9 +703,12 @@ impl Connection<'_> {
                     "signed in",
                 )
             }
-            Verdict::Accepted(_) | Verdict::Refused => self.sign_in_failed(),
+            Verdict::Accepted(_) | Verdict::Refused => {
+                self.permit.failed(&attempt);
+                self.sign_in_failed()
+            }
             Verdict::Unavailable => {
-                self.permit.succeeded(&attempt);
+                self.permit.unchecked(&attempt);
                 self.no("UNAVAILABLE", "cannot check now, try again later")
             }
         }
