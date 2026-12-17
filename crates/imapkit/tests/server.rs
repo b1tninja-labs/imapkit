@@ -252,6 +252,38 @@ fn completions_move_the_state_and_one_command_is_taken_at_a_time() {
 }
 
 #[test]
+fn send_owned_writes_what_send_writes_and_keeps_its_rules() {
+    let big = Data::Fetch {
+        sequence: 1,
+        items: vec![imapkit::FetchItem {
+            name: b"BODY[]".to_vec(),
+            value: Value::Literal {
+                data: vec![b'x'; 5000],
+                binary: false,
+            },
+        }],
+    };
+    let mut by_ref = in_state(State::Selected);
+    command(&mut by_ref, "a NOOP\r\n");
+    by_ref.send(&Data::Exists(2)).unwrap();
+    by_ref.send(&big).unwrap();
+    let mut owned = in_state(State::Selected);
+    command(&mut owned, "a NOOP\r\n");
+    owned.send_owned(Data::Exists(2)).unwrap();
+    owned.send_owned(big.clone()).unwrap();
+    assert_eq!(sent(&mut owned), sent(&mut by_ref));
+    // The rules are the same: no EXPUNGE while a FETCH is answered, and none after the end.
+    let mut server = in_state(State::Selected);
+    command(&mut server, "a FETCH 1 FLAGS\r\n");
+    assert!(matches!(
+        server.send_owned(Data::Expunge(1)),
+        Err(ServerError::State(_))
+    ));
+    server.bye("x").unwrap();
+    assert_eq!(server.send_owned(big), Err(ServerError::Closed));
+}
+
+#[test]
 fn expunge_is_sent_only_while_a_command_allows_it() {
     let mut server = in_state(State::Selected);
     let expunge = Data::Expunge(1);

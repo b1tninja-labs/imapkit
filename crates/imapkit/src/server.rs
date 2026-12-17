@@ -380,7 +380,12 @@ impl Server {
 
     fn untagged(&mut self, data: Data) -> Result<(), ResponseError> {
         let bytes = Response::Untagged(data).encode()?;
-        self.output.extend_from_slice(&bytes);
+        // A large answer is not copied again when nothing is waiting before it.
+        if self.output.is_empty() {
+            self.output = bytes;
+        } else {
+            self.output.extend_from_slice(&bytes);
+        }
         Ok(())
     }
 
@@ -688,6 +693,26 @@ impl Server {
     /// other than `FETCH`, `STORE` and `SEARCH` (RFC 9051 section 7.5.1), for `BYE` or `PREAUTH`, and during
     /// `STARTTLS`; [`ServerError::Response`] for what cannot be written.
     pub fn send(&mut self, data: &Data) -> Result<(), ServerError> {
+        self.may_send(data)?;
+        self.untagged(data.clone())?;
+        Ok(())
+    }
+
+    /// Send untagged data that the caller gives up, so that nothing of it is copied first: a `FETCH` answer with
+    /// large literals is held once by the caller and once as the encoded response, not three times. The same as
+    /// [`send`](Self::send) in what it accepts and writes.
+    ///
+    /// # Errors
+    ///
+    /// As [`send`](Self::send).
+    pub fn send_owned(&mut self, data: Data) -> Result<(), ServerError> {
+        self.may_send(&data)?;
+        self.untagged(data)?;
+        Ok(())
+    }
+
+    /// The rules of [`send`](Self::send), before anything is written.
+    fn may_send(&self, data: &Data) -> Result<(), ServerError> {
         if self.over() {
             return Err(ServerError::Closed);
         }
@@ -710,7 +735,6 @@ impl Server {
             }
             _ => {}
         }
-        self.untagged(data.clone())?;
         Ok(())
     }
 
