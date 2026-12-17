@@ -114,15 +114,28 @@ The settings file is lines of `key value`; `#` starts a comment; an unknown or r
 | `max-message` | Largest message sent, in octets (a message is read whole), and the most octets of body sections one message is answered with in one `FETCH` | 33554432 |
 | `auth-failures` | Failed sign-ins before the connection is closed | 3 |
 | `auth-failures-per-window`, `window` | Failures of one account from one address per window of seconds, before its attempts are slowed (see below) | 10, 3600 |
+| `trusted-networks` | CIDR blocks, IPv4 or IPv6, separated by commas or spaces (at most 64): connections from them are neither delayed nor counted for failed sign-ins (see below) | none |
 | `max-connections`, `max-per-peer` | Connection limits | 100, 10 |
 | `max-messages` | Messages listed per mailbox | 20000 |
 
 Failed sign-ins slow, and refuse nothing: after `auth-failures-per-window` failures of one account from one address,
-that account's `LOGIN` and `AUTHENTICATE` attempts from there wait 1 s, 2 s, 4 s ... up to 30 s each (never more than
+that account's `LOGIN` and `AUTHENTICATE` attempts from there wait 1 s, 2 s, 4 s ... up to 15 s each (never more than
 half the login timeout), and ten times as many across accounts slow every attempt from the address (an IPv6 /64 counts
 as one). A correct password waits like a wrong one, so nobody behind a shared address is locked out by another's
 guesses, and the delay is bounded by the window, 50000 remembered (address, account) pairs and the cap. A connection
-is closed after `auth-failures` failures. A client that stops reading is cut off at the login or idle deadline, and a stop
+is closed after `auth-failures` failures. This is a delay and never a refusal, as RFC 9051 section 11.7 allows
+("limit or delay") and as NIST SP 800-63B-4 and OWASP advise (no lockout that anyone can use against the owner of an
+account); the 15 s cap is Dovecot's. Three details keep the delay from hurting the people it is not meant for:
+a wrong password that the same account at the same address failed with among its last 10 failures is a repeat, which
+is not counted again and does not wait (a client retrying its stored password does not slow itself down, and a
+guesser gains nothing from repeats); a correct password is checked as always and clears the failures of its account
+at that address; and a connection from `trusted-networks` is neither delayed nor counted. The repeat is told by a
+64-bit hash of the password, keyed with a random key made at start, ten to an (address, account) pair; the password is
+never kept, printed or logged, but safe Rust cannot wipe the hash from memory when its entry goes. **Behind a reverse
+proxy or a webmail every client appears as the proxy's address**: that address is then one peer for all the delays,
+and putting it in `trusted-networks` takes the delay away from every client of the proxy, guessers included, the
+same trust `allow-cleartext-auth` puts in a loopback peer. Trust only a network that you control and that does its
+own limiting. A client that stops reading is cut off at the login or idle deadline, and a stop
 reaches a blocked write within 25 ms (the socket is polled while a write cannot go on). What a client can make the server log (the signed-in line too) is rate-limited, each kind of line by itself, so a flood of refused sign-ins does not hide a failing store.
 
 One command's work is bounded. A `FETCH` answers a message at a time, and one message with at most `max-message`

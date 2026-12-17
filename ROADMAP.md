@@ -164,6 +164,12 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). One mailbox, INB
 | [ok] | `imap.host.failure-bound`: no attempt is refused and no wait passes its bound. | RFC 9051 §11.5 | `crates/imapkit-server/src/guard.rs::nothing_is_refused_however_many_fail_and_a_wait_is_bounded` |
 | [ok] | `imap.host.failure-address`: an address that fails across many accounts is slowed as a whole. | RFC 9051 §11.5 | `crates/imapkit-server/src/guard.rs::an_address_that_fails_across_many_accounts_is_slowed_as_a_whole` |
 | [ok] | `imap.host.accounts`: the (address, account) pairs remembered are bounded. | AGENTS.md invariant 4 | `crates/imapkit-server/src/guard.rs::the_accounts_remembered_are_bounded` |
+| [ok] | `imap.host.failure-cap`: a wait is at most 15 s, or half the login timeout when that is less, however many failures. | RFC 9051 §11.7 | `crates/imapkit-server/src/guard.rs::a_wait_never_passes_the_cap_however_long_the_failures_go_on` |
+| [ok] | `imap.host.failure-repeat`: a repeat of a wrong password among the last 10 of its (address, account) pair is not counted and does not wait; different wrong passwords escalate. | RFC 9051 §11.7 | `crates/imapkit-server/tests/server.rs::a_repeated_wrong_password_does_not_escalate_but_different_ones_do` |
+| [ok] | `imap.host.failure-repeat-ring`: the repeats remembered are the latest 10 failed passwords of a pair, as keyed hashes that no output shows; a window forgets them and a correct password clears them. | NIST SP 800-63B-4 §3.2.2 | `crates/imapkit-server/src/guard.rs::only_the_latest_failed_passwords_are_remembered` |
+| [ok] | `imap.host.failure-cap-served`: with many failures the right password is always taken after at most the cap. | RFC 9051 §11.7 | `crates/imapkit-server/tests/server.rs::no_wait_passes_the_cap_and_the_right_password_is_always_taken` |
+| [ok] | `imap.host.trusted`: connections from `trusted-networks` are neither delayed nor counted. | RFC 9051 §11.7 | `crates/imapkit-server/tests/server.rs::trusted_networks_are_exempt_from_the_delay` |
+| [ok] | `imap.host.trusted-parse`: `trusted-networks` is read as CIDR blocks of both families, with v4-mapped addresses, /0 and host prefixes, and a bad block is a startup error that quotes nothing. | RFC 4632 §3.1 | `crates/imapkit-server/src/cidr.rs::malformed_blocks_are_refused_without_quoting_them` |
 | [ok] | `imap.host.accounts-room`: room is made in the full table of pairs a batch at a time, keeping those that failed most. | AGENTS.md invariant 4 | `crates/imapkit-server/src/guard.rs::making_room_is_amortised_and_keeps_what_failed_most` |
 | [ok] | `imap.host.stalled-login`: a client that reads nothing does not hold its slot past the login timeout. | AGENTS.md invariant 4 | `crates/imapkit-server/tests/server.rs::a_client_that_reads_nothing_does_not_hold_its_slot_past_the_login_timeout` |
 | [ok] | `imap.host.stop-write`: a stop is noticed within a few milliseconds by a write to a client that reads nothing. | AGENTS.md invariant 4 | `crates/imapkit-server/src/session.rs::a_stop_is_noticed_while_a_client_reads_nothing` |
@@ -211,10 +217,13 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). One mailbox, INB
   ignored) and `\Recent` is always 0; no SCRAM (the users file holds SCRAM verifiers, which allow password checks only);
   no `CONDSTORE`, `QRESYNC` or `BINARY`. Changes made by other sessions are reported at NOOP, CHECK, EXPUNGE and on the
   IDLE poll, not between other commands. Not tried with a real mail client, and not security-reviewed.
-- **D8. May a correct password be turned away?** `pop3kit-server` (c337885) bounds the queue of one account at one
-  address to the turns within the greatest wait and answers the surplus, after that wait, without looking at the
-  password. Here the wait is only clamped to the greatest wait and nothing is refused, so forty parallel guesses at one
-  account are released together once the clamp is reached, and a correct password waits like a wrong one, never longer
-  than 30 s. Not ported, 2026-12-16, until the owner decides: the queue bound caps guessing at one account from one
-  address, at the price that somebody using that account from the same address while it is guessed at can be told to
-  try again. Recommendation: none until the owner says whether a correct password may ever be turned away.
+- **D8. May a correct password be turned away?** Decided, 2026-12-16: delay only, never refuse. `pop3kit-server`
+  (c337885) bounds the queue of one account at one address and answers the surplus, after the wait, without looking at
+  the password. That is not ported and will not be: the guard here only delays, so nothing is ever refused whatever the
+  failures, and a correct password is looked at after a wait of at most 15 s (half the login timeout when that is
+  less). This follows RFC 9051 section 11.7 ("limit or delay"), NIST SP 800-63B-4 section 3.2.2, OWASP (delay, no
+  lockout that is a denial of service) and Dovecot's penalty (doubling, capped at 15 s, never refusing, repeats of
+  the same wrong password not counted, trusted networks exempt). Parallel guesses at one account are released
+  together at the cap, which a refusal would have prevented; that is the price and it is accepted. The same policy
+  came with it: a repeat of a wrong password among the last 10 of its (address, account) pair is not counted, and
+  `trusted-networks` are neither delayed nor counted.
