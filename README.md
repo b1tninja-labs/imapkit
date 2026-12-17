@@ -108,7 +108,7 @@ The settings file is lines of `key value`; `#` starts a comment; an unknown or r
 | `store` | The mail directory | required |
 | `state` | The directory for UIDs and UIDVALIDITY; it belongs to this server alone, so not the one `pop3kit-server` uses | required |
 | `allow-cleartext-auth` | `on` allows `LOGIN` and `PLAIN` without TLS; only with loopback listeners | `off` |
-| `login-timeout` | Seconds to sign in | 60 |
+| `login-timeout` | Seconds to sign in, not counting the waits the server imposes on failed sign-ins | 60 |
 | `idle-timeout` | Seconds of silence before `BYE` (RFC 9051 section 5.4 asks for at least 1800) | 1800 |
 | `poll-interval` | Seconds between looks at the store during `IDLE` | 5 |
 | `max-message` | Largest message sent, in octets (a message is read whole), and the most octets of body sections one message is answered with in one `FETCH` | 33554432 |

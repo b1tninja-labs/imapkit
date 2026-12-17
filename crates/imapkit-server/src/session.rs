@@ -72,6 +72,9 @@ struct Connection<'a> {
     rev2: bool,
     /// Failed sign-ins on this connection.
     failures: u32,
+    /// How long the server has made this connection wait before a password, which the login time does not
+    /// count: a client that is made to wait is not a slow one.
+    waited: Duration,
     /// A `STARTTLS` handshake is under way.
     upgrading: bool,
     /// An `AUTHENTICATE` waits for the client's answer to a challenge.
@@ -127,6 +130,7 @@ pub(crate) fn serve(
         selected: None,
         rev2: false,
         failures: 0,
+        waited: Duration::ZERO,
         upgrading: false,
         authenticating: false,
         idling: false,
@@ -321,7 +325,7 @@ impl Connection<'_> {
         let settings = &self.shared.settings;
         let mut at = self.heard + settings.idle_timeout;
         if self.account.is_none() {
-            at = at.min(self.connected + settings.login_timeout);
+            at = at.min(self.connected + settings.login_timeout + self.waited);
         }
         if self.tls.as_ref().is_some_and(|t| !t.is_established()) {
             at = at.min(self.handshake_began + HANDSHAKE_TIMEOUT.min(settings.login_timeout));
@@ -345,7 +349,8 @@ impl Connection<'_> {
                 Expiry::No
             };
         }
-        if self.account.is_none() && self.connected.elapsed() > settings.login_timeout {
+        if self.account.is_none() && self.connected.elapsed() > settings.login_timeout + self.waited
+        {
             return Expiry::Bye("login timeout");
         }
         if self.heard.elapsed() > settings.idle_timeout {
@@ -659,8 +664,12 @@ impl Connection<'_> {
     }
 
     fn sign_in(&mut self, name: &str, password: &[u8], authzid: Option<&str>) -> io::Result<Next> {
-        // Nobody is refused for the failures of others; an address that fails often is made to wait.
+        // Nobody is refused for the failures of others; an address that fails often is made to wait. The wait is
+        // not taken out of the time to sign in, so that a correct password is not lost to the login timeout for
+        // the throttle's sake. What that adds up to is bounded: each wait is at most the guard's bound, and a
+        // connection that keeps failing is closed after `auth_failures`.
         let attempt = self.permit.attempt(name, Instant::now());
+        self.waited = self.waited.saturating_add(attempt.wait);
         if let Some(over) = self.pause(attempt.wait) {
             if let Expiry::Bye(text) = over {
                 let _ = self.server.bye(text);

@@ -1220,6 +1220,30 @@ fn failed_sign_ins_slow_an_account_and_close_a_connection_but_refuse_nobody() {
     assert_eq!(identity.1.load(Ordering::SeqCst), 5);
 }
 
+/// The wait the server imposes is not taken out of the time to sign in: four wrong passwords make the fifth wait, and
+/// the right one is looked at though the whole takes longer than the login timeout.
+#[test]
+fn a_correct_password_is_not_lost_to_the_login_timeout_for_a_throttle() {
+    let scratch = Scratch::new();
+    // The greatest wait is half the login timeout, 2 s. Waits of 0, 0, 1, 2 and 2 s add up to 5 s.
+    let server = Running::start(
+        &scratch,
+        "login-timeout 4\nauth-failures 5\nauth-failures-per-window 1\nallow-cleartext-auth on\n",
+    );
+    let mut peer = server.clear();
+    peer.greeting();
+    let start = Instant::now();
+    for _ in 0..4 {
+        assert!(
+            peer.run(&format!("LOGIN {ALICE} wrong"))
+                .contains("NO [AUTHENTICATIONFAILED]")
+        );
+    }
+    let reply = peer.run(&format!("LOGIN {ALICE} {PASSWORD}"));
+    assert!(reply.contains(" OK"), "{reply}");
+    assert!(start.elapsed() > Duration::from_secs(4));
+}
+
 /// Pipeline `CAPABILITY` and read nothing, until the server can take no more.
 fn flood_without_reading(peer: &mut Peer) {
     let Wire::Clear(stream) = &mut peer.wire else {
