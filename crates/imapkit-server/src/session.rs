@@ -31,10 +31,10 @@ use crate::tls;
 const STORE_CHUNK: usize = 64;
 /// How often a waiting connection looks at the clock and the stop flag.
 const TICK: Duration = Duration::from_millis(200);
-/// The longest one call to write may wait, which also bounds how soon a stopping server gives up on a client that
-/// reads nothing. A write that times out ends the session: the operating system does not say how much of it was
-/// sent, so it could not be taken up again.
-const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long a write that cannot go on waits before it tries again, to begin with, and at the most. A client that
+/// reads nothing is looked at this often for a stop and the deadline, and no longer.
+const WRITE_POLL: Duration = Duration::from_millis(2);
+const WRITE_POLL_MAX: Duration = Duration::from_millis(25);
 /// The longest a TLS handshake may take, when the sign-in time is not shorter.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -99,7 +99,6 @@ pub(crate) fn serve(
     // Windows hands the listener's non-blocking mode on to the accepted socket.
     stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(TICK))?;
-    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
     stream.set_nodelay(true)?;
     let settings = &shared.settings;
     let config = ServerConfig {
@@ -1479,31 +1478,55 @@ impl Connection<'_> {
 }
 
 /// Write all of `data` to a socket by `deadline`. A client that reads nothing, or one octet at a time, cannot keep the
-/// connection past it: each call to write waits no longer than what is left, and one that makes no progress in that
-/// time ends the write with an error, as does the deadline or a stop after any write that leaves something unsent.
+/// connection past it, and a stop is noticed within [`WRITE_POLL_MAX`] of the client's refusing to read, whatever the
+/// deadline: the socket is put in non-blocking mode for the write, and a write that cannot go on waits a few
+/// milliseconds, looks at the stop flag and the clock, and tries again. A write with a time limit would not do: after
+/// one times out the state of a Windows socket is not defined, so it cannot be told how much was sent. Failing the
+/// write ends the connection, as does the deadline or a stop after any write that leaves something unsent.
 fn write_by(
+    stream: &mut TcpStream,
+    data: &[u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    stream.set_nonblocking(true)?;
+    let written = write_nonblocking(stream, data, deadline, stop);
+    // Reads rely on the read timeout of a blocking socket.
+    let restored = stream.set_nonblocking(false);
+    written.and(restored)
+}
+
+fn write_nonblocking(
     stream: &mut TcpStream,
     mut data: &[u8],
     deadline: Instant,
     stop: &AtomicBool,
 ) -> io::Result<()> {
+    let mut poll = WRITE_POLL;
     while !data.is_empty() {
-        let left = deadline.saturating_duration_since(Instant::now());
-        // Zero is not a timeout, it is an error.
-        stream.set_write_timeout(Some(left.clamp(Duration::from_millis(1), WRITE_TIMEOUT)))?;
-        match stream.write(data) {
+        let blocked = match stream.write(data) {
             Ok(0) => return Err(ErrorKind::WriteZero.into()),
-            Ok(n) => data = &data[n..],
-            Err(e) if e.kind() == ErrorKind::Interrupted => {}
-            // A timeout is a client that is not reading.
+            Ok(n) => {
+                data = &data[n..];
+                poll = WRITE_POLL;
+                false
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => true,
             Err(e) => return Err(e),
-        }
+        };
         if !data.is_empty() {
             if stop.load(Ordering::SeqCst) {
                 return Err(io::Error::other("the server is stopping"));
             }
-            if Instant::now() >= deadline {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return Err(ErrorKind::TimedOut.into());
+            }
+            // Only a write that could not go on waits: one that made headway goes on at once.
+            if blocked {
+                std::thread::sleep(poll.min(left));
+                poll = (poll * 2).min(WRITE_POLL_MAX);
             }
         }
     }
@@ -1518,7 +1541,11 @@ fn account_of(name: &str) -> Option<Account> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PlainSignIn, wildcard};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::thread;
+
+    use super::*;
 
     #[test]
     fn a_plain_sign_in_prints_no_name() {
@@ -1549,5 +1576,97 @@ mod tests {
         ] {
             assert_eq!(wildcard(pattern.as_bytes(), b"INBOX"), matches, "{pattern}");
         }
+    }
+
+    /// A connected pair, the first end being the server's. The second end is returned to be kept open and unread.
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (listener.accept().unwrap().0, client)
+    }
+
+    /// Write until a write fails, which it must once the buffers of both ends are full, and say how. Some systems
+    /// take a very large write into their buffers at once, so it is written in pieces.
+    fn write_until_error(
+        stream: &mut TcpStream,
+        deadline: Instant,
+        stop: &AtomicBool,
+    ) -> io::Error {
+        let piece = vec![0_u8; 8 << 20];
+        for _ in 0..512 {
+            if let Err(e) = write_by(stream, &piece, deadline, stop) {
+                return e;
+            }
+        }
+        panic!("4 GiB were written to a client that reads nothing");
+    }
+
+    #[test]
+    fn a_stop_is_noticed_while_a_client_reads_nothing() {
+        let (mut server, _client) = pair();
+        let stop = Arc::new(AtomicBool::new(false));
+        let setter = {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::SeqCst);
+                Instant::now()
+            })
+        };
+        // A deadline far off.
+        let start = Instant::now();
+        let e = write_until_error(&mut server, start + Duration::from_secs(60), &stop);
+        let noticed = Instant::now();
+        let set = setter.join().unwrap();
+        assert!(e.to_string().contains("stopping"), "{e}");
+        // Noticed within a poll or two, not at the end of a long write timeout: the bound is generous, for a loaded
+        // machine, and still far below the 60 s of a write that waits for the client.
+        assert!(
+            noticed.saturating_duration_since(set) < Duration::from_secs(2),
+            "{:?}",
+            noticed.saturating_duration_since(set)
+        );
+        // The socket is blocking again, for the reads that follow.
+        let mut again = server.try_clone().unwrap();
+        again
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        let mut one = [0_u8];
+        let e = again.read(&mut one).unwrap_err();
+        assert!(matches!(
+            e.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut
+        ));
+    }
+
+    #[test]
+    fn the_deadline_ends_a_write_to_a_client_that_reads_nothing() {
+        let (mut server, _client) = pair();
+        let stop = AtomicBool::new(false);
+        let start = Instant::now();
+        let e = write_until_error(&mut server, start + Duration::from_millis(300), &stop);
+        assert_eq!(e.kind(), ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    #[test]
+    fn a_reading_client_gets_everything() {
+        let (mut server, mut client) = pair();
+        let stop = AtomicBool::new(false);
+        let reader = thread::spawn(move || {
+            let mut all = Vec::new();
+            client.read_to_end(&mut all).unwrap();
+            all.len()
+        });
+        let data = vec![7_u8; 8 << 20];
+        write_by(
+            &mut server,
+            &data,
+            Instant::now() + Duration::from_secs(60),
+            &stop,
+        )
+        .unwrap();
+        server.shutdown(Shutdown::Write).unwrap();
+        assert_eq!(reader.join().unwrap(), data.len());
     }
 }

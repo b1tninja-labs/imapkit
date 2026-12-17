@@ -1308,6 +1308,27 @@ fn a_signed_in_client_that_reads_nothing_does_not_hold_its_slot_past_the_idle_ti
     drop(stalled);
 }
 
+/// A stop reaches a connection that is blocked writing to a client that reads nothing, at once, and not when the
+/// idle time or a write timeout runs out.
+#[test]
+fn a_stop_ends_a_connection_that_is_writing_to_a_client_that_reads_nothing() {
+    let scratch = Scratch::new();
+    let mut server = Running::start(&scratch, "allow-cleartext-auth on\n");
+    let mut stalled = server.clear();
+    stalled.greeting();
+    stalled.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
+    flood_without_reading(&mut stalled);
+    // The server is held in a write now: its idle time is half an hour away.
+    let start = Instant::now();
+    server.halt();
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        start.elapsed()
+    );
+    drop(stalled);
+}
+
 // ---- bounds on one command ------------------------------------------------------------------------------------
 
 /// The octets a command may have used, as the operating system counts the high-water mark of this process, or `None`
