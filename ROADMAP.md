@@ -10,7 +10,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 6 | 0 |
-| M5 | A server host: `imapkit-server` | 30 | 0 |
+| M5 | A server host: `imapkit-server` | 48 | 0 |
 
 ## Order across the mail family
 
@@ -211,3 +211,10 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). One mailbox, INB
   ignored) and `\Recent` is always 0; no SCRAM (the users file holds SCRAM verifiers, which allow password checks only);
   no `CONDSTORE`, `QRESYNC` or `BINARY`. Changes made by other sessions are reported at NOOP, CHECK, EXPUNGE and on the
   IDLE poll, not between other commands. Not tried with a real mail client, and not security-reviewed.
+- **D8. May a correct password be turned away?** `pop3kit-server` (c337885) bounds the queue of one account at one
+  address to the turns within the greatest wait and answers the surplus, after that wait, without looking at the
+  password. Here the wait is only clamped to the greatest wait and nothing is refused, so forty parallel guesses at one
+  account are released together once the clamp is reached, and a correct password waits like a wrong one, never longer
+  than 30 s. Not ported, 2026-12-16, until the owner decides: the queue bound caps guessing at one account from one
+  address, at the price that somebody using that account from the same address while it is guessed at can be told to
+  try again. Recommendation: none until the owner says whether a correct password may ever be turned away.
