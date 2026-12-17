@@ -46,7 +46,7 @@ client handles both (RFC 9051 appendices A and E):
 | 9755 | UTF-8 support for rev1 | Proposed Standard | obsoletes 6855 | 1 verified (8697, not relevant); text not read | `UTF8=ACCEPT` on rev1 servers | later |
 | 2152 | UTF-7 | Informational | obsoletes 1642 | 2 verified (editorial and a table); text not read | the base of modified UTF-7, which is specified in 9051 appendix A.1 | M2 |
 | 2683 | Implementation recommendations | Informational | updated by 7162 | 1 verified; text not read | - | - |
-| 4632 | CIDR | Best Current Practice (BCP 122) | obsoletes 1519 | 3 verified (6.1, 2 and 5.3: a prefix in a figure, a class bit, a typo in an address; none touches 3.1) | `address/prefix-length` notation of the `trusted-networks` setting of `imapkit-server`; the IPv6 form is RFC 4291 section 2.3 | host |
+| 4632 | CIDR | Best Current Practice (BCP 122) | obsoletes 1519 | 3 verified (6.1, 2 and 5.3: a prefix in a figure, a class bit, a typo in an address; none touches 3.1) | `address/prefix-length` notation of the `trusted-networks` setting of `imapkit-server`; the IPv6 form is RFC 4291 section 2.3. The setting is stricter than the notation: bits past the prefix must be zero and a prefix of 0 is refused, so that a typo cannot trust more than was meant | host |
 
 Also read, for `STATUS=SIZE`: RFC 8438 (the capability name). For the mechanisms `AUTHENTICATE` allows, each
 being one without a security layer: RFC 4422 appendix A (`EXTERNAL`), RFC 4616 section 1 (`PLAIN`), RFC 4505

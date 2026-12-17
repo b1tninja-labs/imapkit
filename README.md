@@ -114,7 +114,7 @@ The settings file is lines of `key value`; `#` starts a comment; an unknown or r
 | `max-message` | Largest message sent, in octets (a message is read whole), and the most octets of body sections one message is answered with in one `FETCH` | 33554432 |
 | `auth-failures` | Failed sign-ins before the connection is closed | 3 |
 | `auth-failures-per-window`, `window` | Failures of one account from one address per window of seconds, before its attempts are slowed (see below) | 10, 3600 |
-| `trusted-networks` | CIDR blocks, IPv4 or IPv6, separated by commas or spaces (at most 64): connections from them are neither delayed nor counted for failed sign-ins (see below) | none |
+| `trusted-networks` | CIDR networks, IPv4 or IPv6, separated by commas or spaces (at most 64; bits past the prefix must be zero and a prefix of 0 is refused): connections from them are neither delayed nor counted for failed sign-ins (see below) | none |
 | `max-connections`, `max-per-peer` | Connection limits | 100, 10 |
 | `max-messages` | Messages listed per mailbox | 20000 |
 

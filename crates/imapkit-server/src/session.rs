@@ -681,7 +681,7 @@ impl Connection<'_> {
             Verdict::Accepted(account)
                 if authzid.is_none_or(|z| account_of(z).as_ref() == Some(&account)) =>
             {
-                self.permit.succeeded(&attempt, Instant::now());
+                self.permit.succeeded(&attempt);
                 log::limited(
                     log::Kind::SignedIn,
                     format_args!("{account} signed in from {}", self.peer.ip()),
@@ -703,10 +703,7 @@ impl Connection<'_> {
                     "signed in",
                 )
             }
-            Verdict::Accepted(_) | Verdict::Refused => {
-                self.permit.failed(&attempt);
-                self.sign_in_failed()
-            }
+            Verdict::Accepted(_) | Verdict::Refused => self.sign_in_failed(),
             Verdict::Unavailable => {
                 self.permit.unchecked(&attempt);
                 self.no("UNAVAILABLE", "cannot check now, try again later")

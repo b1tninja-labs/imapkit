@@ -1283,6 +1283,13 @@ fn a_repeated_wrong_password_does_not_escalate_but_different_ones_do() {
         longest = longest.max(took);
     }
     assert!(longest >= Duration::from_millis(900), "{longest:?}");
+    // The queue of the account is now seconds long, and a repeat of a wrong password in the ring does not join it:
+    // it is not a new guess, and waits for nothing.
+    for password in ["wrong", "guess0", "guess1"] {
+        let (reply, took) = timed_login(&mut peer, password);
+        assert!(reply.contains("NO [AUTHENTICATIONFAILED]"), "{reply}");
+        assert!(took < Duration::from_millis(900), "{password}: {took:?}");
+    }
     // Nothing was refused: the right password is looked at, after its wait, and the repeat of the wrong one is
     // answered as it always was.
     let (reply, took) = timed_login(&mut peer, PASSWORD);
@@ -1371,6 +1378,10 @@ fn trusted_networks_are_checked_when_the_settings_are_read() {
     );
     for value in [
         "10.0.0.0/33",
+        "10.0.0.0/0",
+        "::/0",
+        "10.0.0.1/8",
+        "10.0.0.0/+8",
         "10.0.0.0/",
         "mail.example.org",
         "10.0.0.0/8 nonsense",

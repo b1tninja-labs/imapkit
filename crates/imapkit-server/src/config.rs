@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use mxkit_host::MAX_MESSAGES_CEILING;
 
-use crate::cidr::{self, Cidr};
+use crate::network::{self, Network};
 
 /// Longest configuration file.
 pub const MAX_SETTINGS: u64 = 1 << 20;
@@ -54,10 +54,9 @@ pub struct Settings {
     pub auth_failures_per_window: u32,
     /// The span of the above.
     pub window: Duration,
-    /// Networks whose connections are neither delayed nor counted for failed sign-ins: a webmail or proxy that the
-    /// owner controls. Behind a reverse proxy every client appears as the proxy, so trusting the proxy's address
-    /// trusts every client of it.
-    pub(crate) trusted_networks: Vec<Cidr>,
+    /// Networks whose connections failed sign-ins never slow, and the guard does not count: a webmail or proxy
+    /// that the operator controls. Empty by default. See [`Network`].
+    pub trusted_networks: Vec<Network>,
     /// Most messages of a maildrop served in one session.
     pub max_messages: usize,
     /// How often a session in `IDLE` looks at the store for changes made by others.
@@ -146,9 +145,9 @@ impl Settings {
     /// | `idle-timeout` | seconds, 1 to 86400; RFC 9051 section 5.4 asks for at least 1800 | 1800 |
     /// | `login-timeout` | seconds from connecting to signing in, 1 to 3600; the waits the server imposes are not counted | 60 |
     /// | `auth-failures` | failed sign-ins on one connection, 1 to 100 | 3 |
-    /// | `auth-failures-per-window` | failed sign-ins of one account from one address before its attempts wait 1, 2, 4 ... at most 15 seconds each (or half the login timeout); a repeat of a wrong password among the last 10 of that account and address is not counted; ten times as many from one address slow all of its attempts; no password is refused; 1 to 100000 | 10 |
+    /// | `auth-failures-per-window` | failed sign-ins of one account from one address before its attempts wait 1, 2, 4 ... at most 15 seconds each (or half the login timeout, if less); ten times as many from one address slow all of its attempts, by the same at most. Nothing is ever refused: a correct password is checked after its wait, however many have failed, and the connections waiting for one account at one address are no more than `max-per-peer`. Repeating one wrong password, among the last 10 failures of that account from that address, is not a new guess: it does not wait and does not count again. 1 to 100000 | 10 |
     /// | `window` | seconds, 1 to 2592000 | 3600 |
-    /// | `trusted-networks` | CIDR blocks, IPv4 or IPv6, separated by commas or spaces, up to 64: connections from them are neither delayed nor counted for failed sign-ins. Behind a reverse proxy every client appears as the proxy, so a trusted proxy trusts all its clients, as `allow-cleartext-auth` does | none |
+    /// | `trusted-networks` | CIDR networks, IPv4 or IPv6, separated by spaces or commas, on one line, up to 64 (`10.0.0.0/8, 2001:db8::/32`; a bare address is that one host; bits past the prefix must be zero; `/0` is refused). Connections from them get no delay from failed sign-ins and are not counted by it; they are still limited in number and by `auth-failures`. For a webmail or proxy you control. **Behind a reverse proxy, a Docker port forward or `ssh -R` every client appears as the proxy**: trusting the proxy then trusts every client behind it, and leaving it out makes the proxy's address, and all its users, one address that the delays count together | none |
     /// | `max-messages` | 1 to 200000 | 20000 |
     /// | `poll-interval` | seconds between looks at the store during `IDLE`, 1 to 3600 | 5 |
     /// | `max-message` | octets, 1024 to 1073741824: the largest message read into memory to be fetched or searched | 33554432 |
@@ -238,7 +237,7 @@ impl Draft {
                 s.auth_failures_per_window = number(value, &(1..=100_000))?;
             }
             "window" => s.window = Duration::from_secs(number(value, &(1..=2_592_000))?),
-            "trusted-networks" => s.trusted_networks = cidr::parse_list(value)?,
+            "trusted-networks" => s.trusted_networks = network::parse_list(value)?,
             "max-messages" => s.max_messages = number(value, &(1..=MAX_MESSAGES_CEILING))?,
             "poll-interval" => s.poll_interval = Duration::from_secs(number(value, &(1..=3600))?),
             "max-message" => s.max_message = number(value, &(1024..=(1 << 30)))?,

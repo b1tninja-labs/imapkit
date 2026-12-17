@@ -8,7 +8,6 @@
 //! The maildrop is the one mailbox, `INBOX`. Flags are kept in the store at once, and a message is removed from the
 //! store only when `EXPUNGE` or `CLOSE` asks, through the maildrop lock, which is held for that call alone.
 
-mod cidr;
 mod config;
 mod fetch;
 mod guard;
@@ -16,6 +15,7 @@ mod host;
 mod log;
 mod mail;
 mod mailbox;
+mod network;
 mod search;
 mod session;
 mod sets;
@@ -23,3 +23,4 @@ pub mod tls;
 
 pub use config::{ConfigError, MAX_SETTINGS, Settings};
 pub use host::{Host, StartError, StopHandle};
+pub use network::Network;

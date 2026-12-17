@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use mxkit_host::{Identity, MailStore};
 
 use crate::config::{Settings, is_loopback};
-use crate::guard::{ACCOUNTS, Bounds, CAPACITY, Guard, MAX_DELAY};
+use crate::guard::{ACCOUNTS, Bounds, CAPACITY, Guard, max_delay};
 use crate::log;
 use crate::session;
 use crate::tls::{Certificate, TlsError};
@@ -114,7 +114,7 @@ impl Host {
                 listeners.push((listener, implicit_tls));
             }
         }
-        let guard = Guard::trusting(
+        let guard = Guard::new(
             Bounds {
                 connections: settings.max_connections,
                 per_peer: settings.max_per_peer,
@@ -124,7 +124,7 @@ impl Host {
                 capacity: CAPACITY.max(settings.max_connections),
                 accounts: ACCOUNTS,
                 // A wait must leave the login time to sign in in.
-                max_delay: MAX_DELAY.min(settings.login_timeout / 2),
+                max_delay: max_delay(settings.login_timeout),
             },
             settings.trusted_networks.clone(),
         );
