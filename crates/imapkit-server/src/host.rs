@@ -172,7 +172,7 @@ impl Host {
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
                     // Running out of descriptors and the like: report, and do not spin.
                     Err(e) => {
-                        log::limited(format_args!("accept failed: {e}"));
+                        log::limited(log::Kind::Accept, format_args!("accept failed: {e}"));
                     }
                 }
             }
@@ -200,7 +200,10 @@ impl Host {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
                 let _ = stream.write_all(b"* BYE too many connections\r\n");
             }
-            log::limited(format_args!("refused {}: connection limit", peer.ip()));
+            log::limited(
+                log::Kind::ConnectionRefused,
+                format_args!("refused {}: connection limit", peer.ip()),
+            );
             return None;
         };
         let shared = Arc::clone(&self.shared);
@@ -208,14 +211,18 @@ impl Host {
             .name("imap-connection".into())
             .spawn(move || {
                 if let Err(e) = session::serve(&shared, permit, stream, peer, implicit_tls) {
-                    log::limited(format_args!(
-                        "connection from {} ended: {}",
-                        peer.ip(),
-                        e.kind()
-                    ));
+                    log::limited(
+                        log::Kind::ConnectionEnded,
+                        format_args!("connection from {} ended: {}", peer.ip(), e.kind()),
+                    );
                 }
             })
-            .map_err(|e| log::limited(format_args!("cannot start a thread: {e}")))
+            .map_err(|e| {
+                log::limited(
+                    log::Kind::Thread,
+                    format_args!("cannot start a thread: {e}"),
+                );
+            })
             .ok()
     }
 }

@@ -123,7 +123,7 @@ half the login timeout), and ten times as many across accounts slow every attemp
 as one). A correct password waits like a wrong one, so nobody behind a shared address is locked out by another's
 guesses, and the delay is bounded by the window, 50000 remembered (address, account) pairs and the cap. A connection
 is closed after `auth-failures` failures. A client that stops reading is cut off at the login or idle deadline, and
-what a client can make the server log is rate-limited.
+what a client can make the server log (the signed-in line too) is rate-limited, each kind of line by itself, so a flood of refused sign-ins does not hide a failing store.
 
 One command's work is bounded. A `FETCH` answers a message at a time, and one message with at most `max-message`
 octets of body sections: a message above `max-message`, a section that would pass that budget, and a section with a

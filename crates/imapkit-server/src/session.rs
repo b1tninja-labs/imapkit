@@ -444,11 +444,17 @@ impl Connection<'_> {
         match error {
             StoreError::Locked => self.no("INUSE", "the mailbox is in use"),
             StoreError::CorruptState => {
-                log::limited(format_args!("the mail state cannot be read"));
+                log::limited(
+                    log::Kind::Store,
+                    format_args!("the mail state cannot be read"),
+                );
                 self.no("SERVERBUG", "cannot open the mailbox")
             }
             other => {
-                log::limited(format_args!("the mail store failed: {other}"));
+                log::limited(
+                    log::Kind::Store,
+                    format_args!("the mail store failed: {other}"),
+                );
                 self.no("UNAVAILABLE", "cannot read the mailbox now")
             }
         }
@@ -617,7 +623,10 @@ impl Connection<'_> {
     }
 
     fn sign_in_failed(&mut self) -> io::Result<Next> {
-        log::limited(format_args!("sign-in refused from {}", self.peer.ip()));
+        log::limited(
+            log::Kind::SignInRefused,
+            format_args!("sign-in refused from {}", self.peer.ip()),
+        );
         self.failures += 1;
         let next = self.no("AUTHENTICATIONFAILED", "invalid user name or password")?;
         if self.failures >= self.shared.settings.auth_failures {
@@ -665,7 +674,10 @@ impl Connection<'_> {
                 if authzid.is_none_or(|z| account_of(z).as_ref() == Some(&account)) =>
             {
                 self.permit.succeeded(&attempt);
-                log::line(format_args!("{account} signed in from {}", self.peer.ip()));
+                log::limited(
+                    log::Kind::SignedIn,
+                    format_args!("{account} signed in from {}", self.peer.ip()),
+                );
                 self.account = Some(account);
                 // What clear text no longer offers is left out, as the capabilities of a signed-in client.
                 let capabilities: Vec<String> = self
@@ -859,7 +871,10 @@ impl Connection<'_> {
         match self.refresh() {
             Ok(changes) => self.announce(changes),
             Err(e) => {
-                log::limited(format_args!("cannot look at the mailbox: {e}"));
+                log::limited(
+                    log::Kind::Sync,
+                    format_args!("cannot look at the mailbox: {e}"),
+                );
                 Ok(())
             }
         }
