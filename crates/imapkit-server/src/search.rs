@@ -50,12 +50,18 @@ pub(crate) enum Query {
     Text(Vec<u8>),
 }
 
+/// The longest text a search key may look for, in octets. A search reads every message for each such key, so the
+/// work of one command grows with it.
+pub(crate) const MAX_NEEDLE: usize = 1024;
+
 /// Why the keys were not taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SearchError {
     /// A charset other than the two supported.
     Charset,
     Syntax,
+    /// A text to look for longer than [`MAX_NEEDLE`].
+    Limit,
 }
 
 fn date(value: &Value) -> Option<Day> {
@@ -93,6 +99,15 @@ impl<'a> Reader<'a> {
             .as_astring()
             .map(<[u8]>::to_vec)
             .ok_or(SearchError::Syntax)
+    }
+
+    /// A text to look for in messages, which is bounded: the work of a search grows with it.
+    fn needle(&mut self) -> Result<Vec<u8>, SearchError> {
+        let text = self.text()?;
+        if text.len() > MAX_NEEDLE {
+            return Err(SearchError::Limit);
+        }
+        Ok(text)
     }
 
     fn number(&mut self) -> Result<u64, SearchError> {
@@ -167,16 +182,16 @@ impl<'a> Reader<'a> {
             "SENTON" => Ok(Query::Sent(Order::On, self.day()?)),
             "SENTSINCE" => Ok(Query::Sent(Order::Since, self.day()?)),
             "BCC" | "CC" | "FROM" | "SUBJECT" | "TO" => {
-                let text = self.text()?;
+                let text = self.needle()?;
                 Ok(Query::Header(name.to_ascii_lowercase().into_bytes(), text))
             }
             "HEADER" => {
-                let field = self.text()?;
-                let text = self.text()?;
+                let field = self.needle()?;
+                let text = self.needle()?;
                 Ok(Query::Header(field, text))
             }
-            "BODY" => Ok(Query::Body(self.text()?)),
-            "TEXT" => Ok(Query::Text(self.text()?)),
+            "BODY" => Ok(Query::Body(self.needle()?)),
+            "TEXT" => Ok(Query::Text(self.needle()?)),
             "NOT" => Ok(Query::Not(Box::new(self.key(depth + 1)?))),
             "OR" => {
                 let first = self.key(depth + 1)?;
@@ -215,12 +230,42 @@ pub(crate) fn parse(values: &[Value]) -> Result<Query, SearchError> {
     reader.all(0)
 }
 
-/// Whether `haystack` holds `needle`, ignoring the case of ASCII letters.
+/// Whether `haystack` holds `needle`, ignoring the case of ASCII letters. Knuth-Morris-Pratt: one pass over the
+/// haystack whatever the needle is, where comparing at every offset costs the product of the two lengths.
 pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    needle.is_empty()
-        || haystack
-            .windows(needle.len())
-            .any(|w| w.eq_ignore_ascii_case(needle))
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let wanted = needle.to_ascii_lowercase();
+    // `fail[i]`: the length of the longest proper prefix of `wanted[..=i]` that is also its suffix.
+    let mut fail = vec![0_usize; wanted.len()];
+    let mut k = 0;
+    for i in 1..wanted.len() {
+        while k > 0 && wanted[i] != wanted[k] {
+            k = fail[k - 1];
+        }
+        if wanted[i] == wanted[k] {
+            k += 1;
+        }
+        fail[i] = k;
+    }
+    let mut matched = 0;
+    for &byte in haystack {
+        let byte = byte.to_ascii_lowercase();
+        while matched > 0 && byte != wanted[matched] {
+            matched = fail[matched - 1];
+        }
+        if byte == wanted[matched] {
+            matched += 1;
+            if matched == wanted.len() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// One message, and what is needed to test it.
@@ -336,6 +381,59 @@ mod tests {
     use mxkit_host::MessageId;
 
     use super::*;
+
+    fn naive(haystack: &[u8], needle: &[u8]) -> bool {
+        needle.is_empty()
+            || haystack
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle))
+    }
+
+    #[test]
+    fn contains_agrees_with_the_plain_comparison() {
+        // Small alphabets make partial matches and borders common, which is where a prefix table goes wrong.
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move |modulus: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % modulus
+        };
+        let alphabet = b"aAbB\0";
+        for _ in 0..20_000 {
+            let (mut haystack, mut needle) = (Vec::new(), Vec::new());
+            let spread = 4 + next(2);
+            for _ in 0..next(30) {
+                haystack.push(alphabet[next(spread) as usize]);
+            }
+            for _ in 0..next(7) {
+                needle.push(alphabet[next(spread) as usize]);
+            }
+            assert_eq!(
+                contains(&haystack, &needle),
+                naive(&haystack, &needle),
+                "{haystack:?} {needle:?}"
+            );
+        }
+        assert!(contains(b"xx ABCabc", b"cAbC") && !contains(b"abc", b"abcd"));
+        assert!(contains(b"", b""));
+    }
+
+    /// A needle that matches almost everywhere and nowhere used to cost the product of the two lengths: minutes for
+    /// a large message. The margin is wide, for a slow machine, and the cost now is one pass.
+    #[test]
+    fn a_long_needle_over_a_long_text_is_one_pass() {
+        let haystack = vec![b'a'; 4 << 20];
+        let mut needle = vec![b'a'; MAX_NEEDLE - 1];
+        needle.push(b'b');
+        let start = std::time::Instant::now();
+        assert!(!contains(&haystack, &needle));
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
 
     fn values(text: &str) -> Vec<Value> {
         // One list, as a client writes it, read back through the framer's own reader is not needed here: build it.

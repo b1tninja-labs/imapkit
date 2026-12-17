@@ -6,8 +6,8 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -15,8 +15,8 @@ use imapkit::{Client, Data, Event, Limits, MessageData, Status, Tag, Transport};
 use imapkit_server::{Host, Settings, StartError, StopHandle};
 use mxkit_core::base64;
 use mxkit_host::{
-    Account, DirMailStore, Identity, MailStore, Mechanisms, ScramCredentials, ScramHash, UsersFile,
-    Verdict,
+    Account, DirMailStore, Flags, Folder, Identity, Listing, MailStore, Maildrop, Mechanisms,
+    MessageId, ScramCredentials, ScramHash, StoreError, UsersFile, Verdict,
 };
 use tlskit::auth::{Authenticator, ServerAuth, Verdict as TrustVerdict};
 use tlskit::tls::{Client as TlsClient, ConfigBuilder};
@@ -998,6 +998,11 @@ fn a_message_that_cannot_be_sent_is_refused_and_the_session_goes_on() {
     let mut peer = server.selected();
     assert!(peer.run("FETCH 1 BODY.PEEK[]").contains("NO [CANNOT]"));
     assert!(peer.run("FETCH 2 BODY.PEEK[]").contains("NO [LIMIT]"));
+    // Neither ends the range: the answer for the message that was not sent is `NIL`, and the next one follows.
+    let range = peer.run("FETCH 1:2 (UID BODY.PEEK[])");
+    assert!(range.contains("* 1 FETCH (UID 1 BODY[] NIL)"), "{range}");
+    assert!(range.contains("* 2 FETCH (UID 2 BODY[] NIL)"), "{range}");
+    assert!(range.contains("NO [CANNOT]"), "{range}");
     // What does not need the message is still answered, and the flags of the one that was not sent are unchanged.
     assert!(
         peer.ok("FETCH 1:2 (FLAGS RFC822.SIZE)")
@@ -1277,4 +1282,487 @@ fn a_signed_in_client_that_reads_nothing_does_not_hold_its_slot_past_the_idle_ti
     let mut free = wait_for_slot(&server);
     free.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
     drop(stalled);
+}
+
+// ---- bounds on one command ------------------------------------------------------------------------------------
+
+/// The octets a command may have used, as the operating system counts the high-water mark of this process, or `None`
+/// where this test cannot ask. There is no counting allocator here: the workspace forbids `unsafe`.
+fn peak_memory() -> Option<u64> {
+    if cfg!(target_os = "linux") {
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
+        let kib: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+        return Some(kib * 1024);
+    }
+    if cfg!(windows) {
+        let command = format!("(Get-Process -Id {}).PeakWorkingSet64", std::process::id());
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+            .output()
+            .ok()?;
+        return String::from_utf8_lossy(&out.stdout).trim().parse().ok();
+    }
+    None
+}
+
+/// Send `command` on a signed-in clear connection and read the answer without keeping it, up to the tagged line.
+/// The octets and the tagged line are returned.
+fn discard_answer(peer: &mut Peer, command: &str) -> (u64, String) {
+    peer.count += 1;
+    let tag = format!("m{}", peer.count);
+    peer.write(format!("{tag} {command}\r\n").as_bytes());
+    let Wire::Clear(stream) = &mut peer.wire else {
+        panic!("clear text expected");
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let marker = format!("\r\n{tag} ").into_bytes();
+    let (mut total, mut tail) = (0_u64, Vec::new());
+    let mut chunk = vec![0u8; 1 << 16];
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        assert!(Instant::now() < deadline, "no answer");
+        let n = match stream.read(&mut chunk) {
+            Ok(0) => panic!("the server closed"),
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        total += n as u64;
+        tail.extend_from_slice(&chunk[..n]);
+        if let Some(at) = tail
+            .windows(marker.len())
+            .position(|w| w == marker.as_slice())
+        {
+            let rest = &tail[at + 2..];
+            if let Some(end) = rest.windows(2).position(|w| w == b"\r\n") {
+                return (total, String::from_utf8_lossy(&rest[..end]).into_owned());
+            }
+        }
+        // Only what could hold the marker or the line after it is kept.
+        if tail.len() > 4096 {
+            tail.drain(..tail.len() - 4096);
+        }
+    }
+}
+
+/// One `FETCH` that names an 8 MiB message 64 times used to make the server hold about 190 times the message. What a
+/// command holds is bounded by `max-message` now, whatever the client names.
+#[test]
+fn one_fetch_holds_a_bounded_amount_of_memory_whatever_it_names() {
+    const MESSAGE: usize = 8 << 20;
+    const MAX: u64 = 10 << 20;
+    let scratch = Scratch::new();
+    // Written in pieces, so that this process does not hold the message itself: its peak is what is measured.
+    fs::create_dir_all(scratch.mailbox()).unwrap();
+    let mut file = fs::File::create(scratch.mailbox().join("000000001000.000000000.7.0")).unwrap();
+    file.write_all(&mail("big", "")[..mail("big", "").len() - 2])
+        .unwrap();
+    let piece = vec![b'x'; 1 << 20];
+    for _ in 0..MESSAGE >> 20 {
+        file.write_all(&piece).unwrap();
+    }
+    file.write_all(b"\r\n").unwrap();
+    drop((file, piece));
+    let server = Running::start(
+        &scratch,
+        &format!("allow-cleartext-auth on\nmax-message {MAX}\n"),
+    );
+    let mut peer = server.clear();
+    peer.greeting();
+    peer.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
+    peer.ok("SELECT INBOX");
+    // The first command has paid for what the server sets up once: threads, buffers, the state of the account.
+    let (_, warm) = discard_answer(&mut peer, "FETCH 1 (UID FLAGS)");
+    assert!(warm.contains(" OK"), "{warm}");
+    let Some(before) = peak_memory() else {
+        eprintln!("no way to read the peak memory here");
+        return;
+    };
+    let items = vec!["BODY.PEEK[]"; 64].join(" ");
+    let (octets, last) = discard_answer(&mut peer, &format!("FETCH 1 ({items})"));
+    let after = peak_memory().unwrap();
+    let grew = after.saturating_sub(before);
+    eprintln!("the command raised the peak by {} MiB", grew >> 20);
+    // The message as read, the section as copied for the answer, and the answer as encoded: three copies, not 190.
+    assert!(
+        grew < 3 * MESSAGE as u64 + (4 << 20),
+        "the command raised the peak by {} MiB",
+        grew >> 20
+    );
+    // One copy is sent, `NIL` for the rest, and the command says that it did not answer all.
+    assert!(last.contains("NO [LIMIT]"), "{last}");
+    assert!(octets < 2 * MESSAGE as u64, "{octets}");
+}
+
+#[test]
+fn what_one_message_is_answered_with_is_limited_and_the_rest_is_nil() {
+    let scratch = Scratch::new();
+    scratch.deliver(1000, &mail("m", &"y".repeat(3000)));
+    let server = Running::start(&scratch, "max-message 4096\n");
+    let mut peer = server.selected();
+    let reply = peer.run("FETCH 1 (BODY.PEEK[TEXT] BODY.PEEK[TEXT] BODY.PEEK[1.MIME] FLAGS)");
+    assert!(reply.contains("BODY[TEXT] {3002}"), "{reply}");
+    assert!(reply.contains(" BODY[TEXT] NIL"), "{reply}");
+    assert!(reply.contains("FLAGS ()"), "{reply}");
+    assert!(reply.contains(" NO [LIMIT]"), "{reply}");
+    // A message that was not answered whole is not marked seen.
+    let reply = peer.run("FETCH 1 (BODY[TEXT] BODY[TEXT] FLAGS)");
+    assert!(
+        reply.contains("NO [LIMIT]") && !reply.contains("\\Seen"),
+        "{reply}"
+    );
+    assert!(peer.ok("FETCH 1 FLAGS").contains("FLAGS ()"));
+}
+
+/// A message that cannot be sent no longer ends the range.
+#[test]
+fn one_unsendable_message_does_not_end_the_range() {
+    let scratch = Scratch::new();
+    scratch.deliver(1000, &mail("one", "first"));
+    scratch.deliver(2000, b"Subject: nul\r\n\r\na\0b\r\n");
+    scratch.deliver(3000, &mail("three", "third"));
+    scratch.deliver(4000, &mail("four", &"x".repeat(4000)));
+    scratch.deliver(5000, &mail("five", "fifth"));
+    let server = Running::start(&scratch, "max-message 1024\n");
+    let mut peer = server.selected();
+    let reply = peer.run("FETCH 1:5 BODY[TEXT]");
+    for (number, text) in [(1, "first"), (3, "third"), (5, "fifth")] {
+        assert!(
+            reply.contains(&format!("* {number} FETCH (BODY[TEXT] {{")),
+            "{reply}"
+        );
+        assert!(reply.contains(text), "{reply}");
+    }
+    assert!(reply.contains("* 2 FETCH (BODY[TEXT] NIL)"), "{reply}");
+    assert!(reply.contains("* 4 FETCH (BODY[TEXT] NIL)"), "{reply}");
+    // The tagged answer comes once, after the range, and names the cause that cannot be cured.
+    assert!(
+        reply
+            .trim_end()
+            .ends_with("some messages could not be sent whole"),
+        "{reply}"
+    );
+    assert!(reply.contains(" NO [CANNOT]"), "{reply}");
+    // The ones that were sent whole are seen; the others are not.
+    let flags = peer.ok("FETCH 1:5 FLAGS");
+    for (number, seen) in [(1, true), (2, false), (3, true), (4, false), (5, true)] {
+        assert_eq!(
+            flags.contains(&format!("* {number} FETCH (FLAGS (\\Seen))")),
+            seen,
+            "{flags}"
+        );
+    }
+    // Only the size limit: the code is LIMIT. Items that need the message have no `NIL` form and are left out.
+    let reply = peer.run("FETCH 4 (UID ENVELOPE)");
+    assert!(
+        reply.contains("* 4 FETCH (UID 4)") && reply.contains(" NO [LIMIT]"),
+        "{reply}"
+    );
+    let reply = peer.run("FETCH 4 ENVELOPE");
+    assert!(
+        !reply.contains("FETCH") && reply.contains(" NO [LIMIT]"),
+        "{reply}"
+    );
+}
+
+// ---- a store that watches ---------------------------------------------------------------------------------------
+
+type Hook = Arc<dyn Fn(&DirMailStore) + Send + Sync>;
+type Counter = Arc<dyn Fn(usize) + Send + Sync>;
+
+/// The delivery store, with what a test needs to see or do between two calls.
+struct Spy {
+    inner: DirMailStore,
+    /// Run before the maildrop lock is taken, which is where another session can act.
+    before_lock: Mutex<Option<Hook>>,
+    on_open: Mutex<Option<Counter>>,
+    on_update: Mutex<Option<Counter>>,
+    opens: AtomicUsize,
+    updates: AtomicUsize,
+    single_removes: Arc<AtomicUsize>,
+    batch_removes: Arc<AtomicUsize>,
+    batch_ids: Arc<AtomicUsize>,
+}
+
+impl Spy {
+    fn new(inner: DirMailStore) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            before_lock: Mutex::new(None),
+            on_open: Mutex::new(None),
+            on_update: Mutex::new(None),
+            opens: AtomicUsize::new(0),
+            updates: AtomicUsize::new(0),
+            single_removes: Arc::default(),
+            batch_removes: Arc::default(),
+            batch_ids: Arc::default(),
+        })
+    }
+}
+
+struct SpyLock {
+    inner: Box<dyn Maildrop>,
+    single: Arc<AtomicUsize>,
+    batch: Arc<AtomicUsize>,
+    ids: Arc<AtomicUsize>,
+}
+
+impl Maildrop for SpyLock {
+    fn remove(&mut self, id: MessageId) -> Result<(), StoreError> {
+        self.single.fetch_add(1, Ordering::SeqCst);
+        self.inner.remove(id)
+    }
+
+    fn remove_many(&mut self, ids: &[MessageId]) -> Result<(), StoreError> {
+        self.batch.fetch_add(1, Ordering::SeqCst);
+        self.ids.fetch_add(ids.len(), Ordering::SeqCst);
+        self.inner.remove_many(ids)
+    }
+}
+
+impl MailStore for Spy {
+    fn folders(&self, account: &Account) -> Result<Vec<Folder>, StoreError> {
+        self.inner.folders(account)
+    }
+
+    fn create_folder(&self, account: &Account, folder: &Folder) -> Result<(), StoreError> {
+        self.inner.create_folder(account, folder)
+    }
+
+    fn remove_folder(&self, account: &Account, folder: &Folder) -> Result<(), StoreError> {
+        self.inner.remove_folder(account, folder)
+    }
+
+    fn list(&self, account: &Account, folder: &Folder) -> Result<Listing, StoreError> {
+        self.inner.list(account, folder)
+    }
+
+    fn open(
+        &self,
+        account: &Account,
+        id: MessageId,
+    ) -> Result<Box<dyn std::io::Read + Send>, StoreError> {
+        let nth = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
+        let hook = self.on_open.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(nth);
+        }
+        self.inner.open(account, id)
+    }
+
+    fn update_flags(
+        &self,
+        account: &Account,
+        id: MessageId,
+        add: Flags,
+        remove: Flags,
+    ) -> Result<Flags, StoreError> {
+        let nth = self.updates.fetch_add(1, Ordering::SeqCst) + 1;
+        let hook = self.on_update.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(nth);
+        }
+        self.inner.update_flags(account, id, add, remove)
+    }
+
+    fn move_to(
+        &self,
+        account: &Account,
+        id: MessageId,
+        folder: &Folder,
+    ) -> Result<u32, StoreError> {
+        self.inner.move_to(account, id, folder)
+    }
+
+    fn remove(&self, account: &Account, id: MessageId) -> Result<(), StoreError> {
+        self.inner.remove(account, id)
+    }
+
+    fn lock_maildrop(&self, account: &Account) -> Result<Box<dyn Maildrop>, StoreError> {
+        let hook = self.before_lock.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(&self.inner);
+        }
+        Ok(Box::new(SpyLock {
+            inner: self.inner.lock_maildrop(account)?,
+            single: self.single_removes.clone(),
+            batch: self.batch_removes.clone(),
+            ids: self.batch_ids.clone(),
+        }))
+    }
+}
+
+/// A server over a [`Spy`], signed in with the inbox selected.
+fn watched(scratch: &Scratch, extra: &str) -> (Running, Arc<Spy>, Peer) {
+    let spy = Spy::new(scratch.store());
+    let running = Running::with(scratch.settings(extra), scratch.users(), spy.clone());
+    let peer = running.selected();
+    (running, spy, peer)
+}
+
+fn alice() -> Account {
+    Account::new("alice", "example.org").unwrap()
+}
+
+/// Another session of the account clears `\Deleted` on every message, after this one has read the flags and before it
+/// has the lock. The message the user kept must stay: this used to remove it.
+#[test]
+fn expunge_close_and_uid_expunge_leave_a_message_that_is_no_longer_deleted() {
+    for command in ["EXPUNGE", "UID EXPUNGE 1:*", "CLOSE"] {
+        let scratch = Scratch::new();
+        for n in 1..=3 {
+            scratch.deliver(1000 * n, &mail(&format!("m{n}"), "text"));
+        }
+        let (_server, spy, mut peer) = watched(&scratch, "");
+        peer.ok("STORE 2 +FLAGS (\\Deleted)");
+        *spy.before_lock.lock().unwrap() = Some(Arc::new(|store: &DirMailStore| {
+            let listing = store.list(&alice(), &Folder::inbox()).unwrap();
+            for m in &listing.messages {
+                store
+                    .update_flags(&alice(), m.id, Flags::NONE, Flags::DELETED)
+                    .unwrap();
+            }
+        }));
+        let reply = peer.ok(command);
+        let announced = reply
+            .lines()
+            .any(|l| l.starts_with("* ") && l.ends_with(" EXPUNGE"));
+        assert!(!announced, "{command}: {reply}");
+        assert_eq!(
+            scratch.mailbox().read_dir().unwrap().count(),
+            3,
+            "{command}"
+        );
+    }
+}
+
+/// All of the messages go in one call to the maildrop, not one call for each.
+#[test]
+fn expunge_removes_all_in_one_call() {
+    let scratch = Scratch::new();
+    for n in 1..=12 {
+        scratch.deliver(1000 * n, &mail(&format!("m{n}"), "text"));
+    }
+    let (_server, spy, mut peer) = watched(&scratch, "");
+    peer.ok("STORE 1:10 +FLAGS (\\Deleted)");
+    let reply = peer.ok("EXPUNGE");
+    assert_eq!(reply.matches("* 1 EXPUNGE").count(), 10, "{reply}");
+    assert_eq!(spy.batch_removes.load(Ordering::SeqCst), 1);
+    assert_eq!(spy.batch_ids.load(Ordering::SeqCst), 10);
+    assert_eq!(spy.single_removes.load(Ordering::SeqCst), 0);
+    assert_eq!(scratch.mailbox().read_dir().unwrap().count(), 2);
+    // Only the ones that a UID set names.
+    peer.ok("STORE 1:2 +FLAGS (\\Deleted)");
+    let reply = peer.ok("UID EXPUNGE 12");
+    assert_eq!(reply.trim_end().lines().count(), 2, "{reply}");
+    assert_eq!(scratch.mailbox().read_dir().unwrap().count(), 1);
+    peer.ok("UID EXPUNGE 11");
+    assert_eq!(scratch.mailbox().read_dir().unwrap().count(), 0);
+}
+
+fn wait_for_bye(peer: &mut Peer) -> String {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !peer.text().contains("* BYE") {
+        assert!(Instant::now() < deadline, "no BYE in {:?}", peer.text());
+        peer.fill(Duration::from_millis(200));
+    }
+    peer.text()
+}
+
+/// A stop reaches a command that is under way, not only the next one: the loop over the messages looks at the flag.
+#[test]
+fn a_stop_ends_a_long_command_between_messages() {
+    const MESSAGES: u64 = 150;
+    for command in [
+        "FETCH 1:* BODY.PEEK[]",
+        "SEARCH BODY needle",
+        "STORE 1:* +FLAGS (\\Flagged)",
+    ] {
+        let scratch = Scratch::new();
+        for n in 1..=MESSAGES {
+            scratch.deliver(1000 * n, &mail(&format!("m{n}"), "text"));
+        }
+        let (server, spy, mut peer) = watched(&scratch, "");
+        let stop = server.stop.clone();
+        let at_three: Counter = Arc::new(move |nth| {
+            if nth == 3 {
+                stop.stop();
+            }
+        });
+        *spy.on_open.lock().unwrap() = Some(at_three.clone());
+        *spy.on_update.lock().unwrap() = Some(at_three);
+        peer.write(format!("x {command}\r\n").as_bytes());
+        let text = wait_for_bye(&mut peer);
+        assert!(
+            text.contains("* BYE server shutting down"),
+            "{command}: {text}"
+        );
+        assert!(!text.contains("x OK"), "{command}: {text}");
+        let calls = spy.opens.load(Ordering::SeqCst) + spy.updates.load(Ordering::SeqCst);
+        // STORE goes by chunks of 64, and the chunk it had begun is finished.
+        let most = if command.starts_with("STORE") { 70 } else { 10 };
+        assert!(calls < most, "{command}: {calls} calls");
+    }
+}
+
+/// A stop reaches `EXPUNGE` before it removes anything.
+#[test]
+fn a_stop_during_expunge_removes_nothing() {
+    let scratch = Scratch::new();
+    for n in 1..=5 {
+        scratch.deliver(1000 * n, &mail(&format!("m{n}"), "text"));
+    }
+    let (server, spy, mut peer) = watched(&scratch, "");
+    peer.ok("STORE 1:5 +FLAGS (\\Deleted)");
+    let stop = server.stop.clone();
+    *spy.before_lock.lock().unwrap() = Some(Arc::new(move |_| stop.stop()));
+    peer.write(b"x EXPUNGE\r\n");
+    let text = wait_for_bye(&mut peer);
+    assert!(text.contains("* BYE server shutting down"), "{text}");
+    assert_eq!(spy.batch_removes.load(Ordering::SeqCst), 0);
+    assert_eq!(scratch.mailbox().read_dir().unwrap().count(), 5);
+}
+
+/// The idle time keeps running while a command works: a command that outlasts it ends the session.
+#[test]
+fn a_command_that_outlasts_the_idle_timeout_ends_the_session() {
+    const MESSAGES: u64 = 40;
+    let scratch = Scratch::new();
+    for n in 1..=MESSAGES {
+        scratch.deliver(1000 * n, &mail(&format!("m{n}"), "text"));
+    }
+    let (_server, spy, mut peer) = watched(&scratch, "idle-timeout 1\n");
+    *spy.on_open.lock().unwrap() = Some(Arc::new(|_| thread::sleep(Duration::from_millis(250))));
+    peer.write(b"x FETCH 1:* BODY.PEEK[]\r\n");
+    let text = wait_for_bye(&mut peer);
+    assert!(text.contains("* BYE autologout"), "{text}");
+    assert!(spy.opens.load(Ordering::SeqCst) < 20);
+}
+
+#[test]
+fn a_search_text_is_bounded() {
+    let scratch = Scratch::new();
+    scratch.deliver(1000, &mail("m", &format!("{}b", "a".repeat(2_000_000))));
+    let server = Running::start(&scratch, "");
+    let mut peer = server.selected();
+    let long = "a".repeat(1025);
+    for key in ["BODY", "TEXT", "SUBJECT", "HEADER X-Y"] {
+        let reply = peer.run(&format!("SEARCH {key} {long}"));
+        assert!(
+            reply.contains(" NO [LIMIT]") && !reply.contains("* SEARCH"),
+            "{key}: {reply}"
+        );
+    }
+    // At the limit, and over a large body, the answer comes at once.
+    let needle = format!("{}b", "a".repeat(1023));
+    let start = Instant::now();
+    let reply = peer.ok(&format!("SEARCH BODY {needle}"));
+    assert!(reply.contains("* SEARCH 1"), "{reply}");
+    assert!(
+        start.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        start.elapsed()
+    );
 }

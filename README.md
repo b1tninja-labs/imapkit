@@ -111,7 +111,7 @@ The settings file is lines of `key value`; `#` starts a comment; an unknown or r
 | `login-timeout` | Seconds to sign in | 60 |
 | `idle-timeout` | Seconds of silence before `BYE` (RFC 9051 section 5.4 asks for at least 1800) | 1800 |
 | `poll-interval` | Seconds between looks at the store during `IDLE` | 5 |
-| `max-message` | Largest message sent, in octets (a message is read whole) | 33554432 |
+| `max-message` | Largest message sent, in octets (a message is read whole), and the most octets of body sections one message is answered with in one `FETCH` | 33554432 |
 | `auth-failures` | Failed sign-ins before the connection is closed | 3 |
 | `auth-failures-per-window`, `window` | Failures of one account from one address per window of seconds, before its attempts are slowed (see below) | 10, 3600 |
 | `max-connections`, `max-per-peer` | Connection limits | 100, 10 |
@@ -124,6 +124,16 @@ as one). A correct password waits like a wrong one, so nobody behind a shared ad
 guesses, and the delay is bounded by the window, 50000 remembered (address, account) pairs and the cap. A connection
 is closed after `auth-failures` failures. A client that stops reading is cut off at the login or idle deadline, and
 what a client can make the server log is rate-limited.
+
+One command's work is bounded. A `FETCH` answers a message at a time, and one message with at most `max-message`
+octets of body sections: a message above `max-message`, a section that would pass that budget, and a section with a
+NUL (which a literal may not hold, RFC 9051 section 7.5.2) are answered with `NIL` (or, for `ENVELOPE` and the body
+structures, left out), the rest of the range is answered, such a message is not marked `\Seen`, and the command ends
+with `NO [LIMIT]` or, when a NUL was the cause, `NO [CANNOT]`. A `SEARCH` text may be at most 1024 octets
+(`NO [LIMIT]` above that). `FETCH`, `SEARCH`, `STORE` and `EXPUNGE` look at the stop flag and the idle (or sign-in)
+deadline between messages, which is measured from the last octet the client sent, and end the session with `BYE`
+when it has passed. `EXPUNGE`, `UID EXPUNGE` and `CLOSE` take the maildrop lock first, read the flags again under
+it and remove only what is still `\Deleted`, in one call of the store.
 
 Before TLS the server announces `STARTTLS` and `LOGINDISABLED`, and `AUTHENTICATE` and `LOGIN` answer
 `NO [PRIVACYREQUIRED]`. `\Deleted` messages stay in the store until `EXPUNGE` or `CLOSE`, which remove them while

@@ -165,6 +165,17 @@ pub(crate) fn parse_items(value: &Value) -> Option<Vec<Item>> {
 pub(crate) enum Unsendable {
     /// The text holds NUL, which a literal of this kind may not (RFC 9051 section 9).
     Nul,
+    /// The answers of this message have used up what one message may be answered with.
+    Limit,
+}
+
+/// What stands for an item that is withheld: `NIL`, which the grammar allows for a body section (`nstring`, RFC 9051
+/// section 9). The other items of a message have no such form, and are left out.
+pub(crate) fn withheld(item: &Item) -> Option<FetchItem> {
+    match item {
+        Item::Section(s) => Some(named(&s.name, Value::Atom(b"NIL".to_vec()))),
+        _ => None,
+    }
 }
 
 fn number(n: u64) -> Value {
@@ -203,6 +214,9 @@ fn structure_of(message: &[u8], extended: bool) -> Value {
 }
 
 /// The answer to one item. `content` is the message, present when [`Item::needs_content`] said it is needed.
+/// `budget` is what is left of the octets of body sections that one message may be answered with: a section is
+/// taken from it before it is copied, so a client that names the whole message 64 times holds it once and is refused
+/// the rest.
 ///
 /// # Errors
 ///
@@ -212,6 +226,7 @@ pub(crate) fn answer(
     entry: &Entry,
     flags: Flags,
     content: Option<&[u8]>,
+    budget: &mut u64,
 ) -> Result<FetchItem, Unsendable> {
     let message = content.unwrap_or_default();
     Ok(match item {
@@ -226,16 +241,23 @@ pub(crate) fn answer(
         Item::Body => named("BODY", structure_of(message, false)),
         Item::BodyStructure => named("BODYSTRUCTURE", structure_of(message, true)),
         Item::Section(s) => {
-            let mut text = mail::extract(message, &s.section).unwrap_or_default();
+            let text = mail::extract(message, &s.section).unwrap_or_default();
+            let mut text: &[u8] = &text;
             if let Some((start, len)) = s.partial {
                 let from = usize::try_from(start).map_or(text.len(), |n| n.min(text.len()));
                 let to = usize::try_from(len)
                     .map_or(text.len(), |n| from.saturating_add(n).min(text.len()));
-                text = text[from..to].to_vec();
+                text = &text[from..to];
             }
             if text.contains(&0) {
                 return Err(Unsendable::Nul);
             }
+            let size = u64::try_from(text.len()).unwrap_or(u64::MAX);
+            if size > *budget {
+                return Err(Unsendable::Limit);
+            }
+            *budget -= size;
+            let text = text.to_vec();
             named(
                 &s.name,
                 Value::Literal {
@@ -329,7 +351,7 @@ mod tests {
         let message = b"Subject: s\r\nFrom: a@b.test\r\n\r\nhello\r\n";
         let get = |text: &str| {
             let item = &parse_items(&atom(text)).unwrap()[0];
-            answer(item, &e, e.flags, Some(message)).unwrap()
+            answer(item, &e, e.flags, Some(message), &mut 1_000_000).unwrap()
         };
         assert_eq!(get("UID").value, atom("4"));
         assert_eq!(get("RFC822.SIZE").value, atom("42"));
@@ -381,8 +403,27 @@ mod tests {
         let e = entry();
         let item = &parse_items(&atom("BODY.PEEK[]")).unwrap()[0];
         assert_eq!(
-            answer(item, &e, e.flags, Some(b"a\0b\r\n")),
+            answer(item, &e, e.flags, Some(b"a\0b\r\n"), &mut 1_000_000),
             Err(Unsendable::Nul)
         );
+    }
+
+    #[test]
+    fn a_message_is_answered_within_its_budget() {
+        let e = entry();
+        let message = vec![b'x'; 1000];
+        let item = &parse_items(&atom("BODY.PEEK[]")).unwrap()[0];
+        let mut budget = 1500;
+        assert!(answer(item, &e, e.flags, Some(&message), &mut budget).is_ok());
+        assert_eq!(budget, 500);
+        // The second whole message does not fit, and what is left is not touched.
+        assert_eq!(
+            answer(item, &e, e.flags, Some(&message), &mut budget),
+            Err(Unsendable::Limit)
+        );
+        assert_eq!(budget, 500);
+        let part = &parse_items(&atom("BODY.PEEK[]<0.400>")).unwrap()[0];
+        assert!(answer(part, &e, e.flags, Some(&message), &mut budget).is_ok());
+        assert_eq!(budget, 100);
     }
 }

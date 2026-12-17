@@ -3,6 +3,7 @@
 //! The content is whatever a stranger sent. Every parse here is bounded by `mxkit-message`'s limits, and one that
 //! fails is answered as a plain message rather than refused.
 
+use std::borrow::Cow;
 use std::io::{self, Read};
 
 use imapkit::Value;
@@ -14,9 +15,11 @@ use mxkit_message::mime::{Disposition, DispositionType, Parameters};
 use mxkit_message::multipart::{Entity, EntityLimits};
 use mxkit_message::structured::ListLimits;
 
-/// Read a message into memory. `None` when it is longer than `max`.
-pub(crate) fn read_all(reader: impl Read, max: u64) -> io::Result<Option<Vec<u8>>> {
-    let mut data = Vec::new();
+/// Read a message into memory. `None` when it is longer than `max`. `size` is what the store says the message
+/// holds, so that the buffer is made once and does not double its way there.
+pub(crate) fn read_all(reader: impl Read, max: u64, size: u64) -> io::Result<Option<Vec<u8>>> {
+    let mut data =
+        Vec::with_capacity(usize::try_from(size.min(max).saturating_add(1)).unwrap_or(0));
     reader.take(max.saturating_add(1)).read_to_end(&mut data)?;
     Ok((data.len() as u64 <= max).then_some(data))
 }
@@ -167,8 +170,9 @@ fn field_name(field: &[u8]) -> &[u8] {
     field[..colon].trim_ascii_end()
 }
 
-/// The text of a section, or `None` when the message has no such part.
-pub(crate) fn extract(message: &[u8], section: &Section) -> Option<Vec<u8>> {
+/// The text of a section, or `None` when the message has no such part. What is a stretch of the message is not
+/// copied: a client can ask for the same large section many times, and a caller takes only what it is to send.
+pub(crate) fn extract<'a>(message: &'a [u8], section: &Section) -> Option<Cow<'a, [u8]>> {
     // Whose header and text are meant: the message itself, or the one a part encapsulates.
     let root = parse(message);
     let text: &[u8] = if section.path.is_empty() {
@@ -176,7 +180,7 @@ pub(crate) fn extract(message: &[u8], section: &Section) -> Option<Vec<u8>> {
     } else {
         let part = descend(root.as_ref()?, &section.path)?;
         match section.part {
-            Part::Full => return Some(part.body.to_vec()),
+            Part::Full => return Some(Cow::Borrowed(part.body)),
             Part::Mime => {
                 let mut out: Vec<u8> = part
                     .header
@@ -186,7 +190,7 @@ pub(crate) fn extract(message: &[u8], section: &Section) -> Option<Vec<u8>> {
                     .copied()
                     .collect();
                 out.extend_from_slice(b"\r\n");
-                return Some(out);
+                return Some(Cow::Owned(out));
             }
             _ if is_message(part) => part.body,
             _ => return None,
@@ -195,9 +199,9 @@ pub(crate) fn extract(message: &[u8], section: &Section) -> Option<Vec<u8>> {
     let split = header_len(text);
     let header = &text[..split];
     Some(match &section.part {
-        Part::Full => text.to_vec(),
-        Part::Header => header.to_vec(),
-        Part::Text => text[split..].to_vec(),
+        Part::Full => Cow::Borrowed(text),
+        Part::Header => Cow::Borrowed(header),
+        Part::Text => Cow::Borrowed(&text[split..]),
         Part::Mime => return None,
         Part::HeaderFields(names) | Part::HeaderFieldsNot(names) => {
             let keep = matches!(section.part, Part::HeaderFields(_));
@@ -211,7 +215,7 @@ pub(crate) fn extract(message: &[u8], section: &Section) -> Option<Vec<u8>> {
                 }
             }
             out.extend_from_slice(b"\r\n");
-            out
+            Cow::Owned(out)
         }
     })
 }
@@ -449,7 +453,7 @@ mod tests {
     const MESSAGE: &[u8] = b"From: A <a@x.test>\r\nSubject: hi\r\n there\r\nTo: b@y.test\r\nContent-Type: multipart/mixed; boundary=zz\r\n\r\n--zz\r\nContent-Type: text/plain\r\n\r\nfirst\r\n--zz\r\nContent-Type: message/rfc822\r\n\r\nSubject: inner\r\n\r\ninner body\r\n--zz--\r\n";
 
     fn section(spec: &str) -> Option<Vec<u8>> {
-        extract(MESSAGE, &parse_section(spec.as_bytes()).unwrap())
+        extract(MESSAGE, &parse_section(spec.as_bytes()).unwrap()).map(Cow::into_owned)
     }
 
     #[test]
@@ -522,7 +526,7 @@ mod tests {
     fn a_single_part_message_has_a_part_one() {
         let message = b"Subject: s\r\n\r\nbody\r\n";
         let one = extract(message, &parse_section(b"1").unwrap()).unwrap();
-        assert_eq!(one, b"body\r\n");
+        assert_eq!(&*one, b"body\r\n");
         assert_eq!(extract(message, &parse_section(b"2").unwrap()), None);
     }
 

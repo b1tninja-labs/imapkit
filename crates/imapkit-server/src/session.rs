@@ -2,6 +2,7 @@
 //!
 //! Nothing a client sends is logged: a password is often typed where a name belongs.
 
+use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,6 +27,8 @@ use crate::search::{self, Lazy, SearchError, Target};
 use crate::sets::{self, Set};
 use crate::tls;
 
+/// How many messages one chunk of `STORE` changes between two looks at the clock and the stop flag.
+const STORE_CHUNK: usize = 64;
 /// How often a waiting connection looks at the clock and the stop flag.
 const TICK: Duration = Duration::from_millis(200);
 /// The longest one call to write may wait, which also bounds how soon a stopping server gives up on a client that
@@ -135,6 +138,52 @@ pub(crate) fn serve(
     .run()
 }
 
+/// The items of one message of a `FETCH`: what is sent, whether all of it could be, and the code of the `NO` that
+/// says it could not (`CANNOT` for a NUL, which does not pass, and `LIMIT` for what is too large).
+fn answers(
+    items: &[Item],
+    entry: &Entry,
+    content: Option<&[u8]>,
+    too_large: bool,
+    budget: u64,
+) -> (Vec<imapkit::FetchItem>, bool, Option<&'static str>) {
+    let mut budget = budget;
+    let mut cause = too_large.then_some("LIMIT");
+    let mut out = Vec::with_capacity(items.len() + 1);
+    for item in items {
+        if too_large && item.needs_content() {
+            out.extend(fetch::withheld(item));
+            continue;
+        }
+        match fetch::answer(item, entry, entry.flags, content, &mut budget) {
+            Ok(answer) => out.push(answer),
+            Err(why) => {
+                cause = match why {
+                    Unsendable::Nul => Some("CANNOT"),
+                    Unsendable::Limit => cause.or(Some("LIMIT")),
+                };
+                out.extend(fetch::withheld(item));
+            }
+        }
+    }
+    (out, cause.is_none(), cause)
+}
+
+/// The names of an `AUTHENTICATE PLAIN` message. `Debug` says nothing of them.
+struct PlainSignIn {
+    authcid: String,
+    authzid: Option<String>,
+}
+
+impl std::fmt::Debug for PlainSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlainSignIn")
+            .field("authcid", &"<redacted>")
+            .field("authzid", &self.authzid.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
 fn code(name: &str) -> Code {
     Code::Other {
         name: name.into(),
@@ -173,9 +222,12 @@ fn wildcard(pattern: &[u8], name: &[u8]) -> bool {
 }
 
 /// A message read whole, or `None` when it is gone or too long.
-fn read_message(shared: &Shared, account: &Account, id: MessageId) -> Option<Vec<u8>> {
-    let reader = shared.store.open(account, id).ok()?;
-    mail::read_all(reader, shared.settings.max_message)
+fn read_message(shared: &Shared, account: &Account, entry: &Entry) -> Option<Vec<u8>> {
+    if entry.size > shared.settings.max_message {
+        return None;
+    }
+    let reader = shared.store.open(account, entry.id).ok()?;
+    mail::read_all(reader, shared.settings.max_message, entry.size)
         .ok()
         .flatten()
 }
@@ -344,6 +396,28 @@ impl Connection<'_> {
 
     fn say(&mut self, data: &Data) -> io::Result<()> {
         self.server.send(data).map_err(io::Error::other)
+    }
+
+    /// As [`say`](Self::say) for an answer that is not wanted again, which is not copied.
+    fn say_owned(&mut self, data: Data) -> io::Result<()> {
+        self.server.send_owned(data).map_err(io::Error::other)
+    }
+
+    /// Whether a long command is to stop now: the server is stopping, or the idle or sign-in time ran out while
+    /// the command was at work. The client is told, and `Some` says to close. Nothing a command has not finished is
+    /// kept: `EXPUNGE` removes in one step after its last check.
+    fn interrupted(&mut self) -> Option<Next> {
+        let text = if self.shared.stop.load(Ordering::SeqCst) {
+            "server shutting down"
+        } else {
+            match self.expired() {
+                Expiry::No => return None,
+                Expiry::Silent => return Some(Next::Close),
+                Expiry::Bye(text) => text,
+            }
+        };
+        let _ = self.server.bye(text);
+        Some(Next::Close)
     }
 
     fn done(&mut self, status: Status, code: Option<Code>, text: &str) -> io::Result<Next> {
@@ -525,11 +599,19 @@ impl Connection<'_> {
     /// Decide the one message of `AUTHENTICATE PLAIN` (RFC 4616 section 2).
     fn plain(&mut self, octets: &[u8]) -> io::Result<Next> {
         match PlainRequest::parse(octets) {
-            Ok(request) => self.sign_in(
-                &request.authcid,
-                request.password.as_bytes(),
-                request.authzid.as_deref(),
-            ),
+            Ok(request) => {
+                // `PlainRequest` derives `Debug`, which would print the names a client sent, and clients type
+                // passwords where a name belongs. What is kept here cannot be printed.
+                let who = PlainSignIn {
+                    authcid: request.authcid,
+                    authzid: request.authzid,
+                };
+                self.sign_in(
+                    &who.authcid,
+                    request.password.as_bytes(),
+                    who.authzid.as_deref(),
+                )
+            }
             Err(_) => self.bad("invalid PLAIN response"),
         }
     }
@@ -800,6 +882,11 @@ impl Connection<'_> {
 
     /// Remove the messages marked `\Deleted` through the maildrop lock, which is held for this alone. Returns the
     /// answer when it failed.
+    ///
+    /// The lock is taken first, and the flags are read again under it: another session of the account may have
+    /// cleared `\Deleted` since this one last looked, and a message the user has just kept is not removed. (A
+    /// session may still change flags between that look and the removal, as the lock does not stop that: the window
+    /// is that of one listing and one removal, not of a command.) All the messages go in one call of the maildrop.
     fn remove_deleted(&mut self, only: Option<&Set>, silent: bool) -> io::Result<Option<Next>> {
         let shared = self.shared;
         let account = self.who()?;
@@ -807,26 +894,54 @@ impl Connection<'_> {
             Ok(lock) => lock,
             Err(e) => return self.failed(e).map(Some),
         };
-        let Some(selected) = self.selected.as_mut() else {
+        let fresh: HashMap<MessageId, Flags> = match shared.store.list(&account, &Folder::inbox()) {
+            Ok(listing) => listing.messages.iter().map(|m| (m.id, m.flags)).collect(),
+            Err(e) => {
+                drop(lock);
+                return self.failed(e).map(Some);
+            }
+        };
+        let Some(entries) = self
+            .selected
+            .as_ref()
+            .map(|s| (s.star_uid(), s.entries.clone()))
+        else {
             return Ok(Some(self.no("CANNOT", "no mailbox is selected")?));
         };
-        let star = selected.star_uid();
-        let (mut removed, mut failure) = (Vec::new(), None);
-        for (index, entry) in selected.entries.iter().enumerate() {
-            let chosen = only.is_none_or(|set| set.contains(entry.uid, star));
-            if !chosen || !entry.flags.contains(Flags::DELETED) {
-                continue;
+        let (star, entries) = entries;
+        let (mut removed, mut ids) = (Vec::new(), Vec::new());
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(next) = self.interrupted() {
+                // Nothing has been removed: the one call comes after the last check.
+                return Ok(Some(next));
             }
-            match lock.remove(entry.id) {
-                // Gone already is removed.
-                Ok(()) | Err(StoreError::NoSuchMessage) => removed.push(index),
-                Err(e) => {
+            let chosen = only.is_none_or(|set| set.contains(entry.uid, star));
+            let deleted = fresh
+                .get(&entry.id)
+                .is_some_and(|flags| flags.contains(Flags::DELETED));
+            if chosen && deleted {
+                removed.push(index);
+                ids.push(entry.id);
+            }
+        }
+        let mut failure = None;
+        if !ids.is_empty() {
+            if let Err(e) = lock.remove_many(&ids) {
+                // Some may be gone and some not, and which is for the store to say.
+                let left: HashSet<MessageId> = match shared.store.list(&account, &Folder::inbox()) {
+                    Ok(listing) => listing.messages.iter().map(|m| m.id).collect(),
+                    Err(_) => ids.iter().copied().collect(),
+                };
+                removed.retain(|&i| !left.contains(&entries[i].id));
+                if removed.len() < ids.len() {
                     failure = Some(e);
-                    break;
                 }
             }
         }
         drop(lock);
+        let Some(selected) = self.selected.as_mut() else {
+            return Ok(Some(self.no("CANNOT", "no mailbox is selected")?));
+        };
         // Each number is as it stands once the ones before it have gone.
         let numbers: Vec<u32> = removed
             .iter()
@@ -958,7 +1073,8 @@ impl Connection<'_> {
             .and_then(Value::as_astring)
             .map(<[u8]>::to_ascii_uppercase)
             .unwrap_or_default();
-        let rest = &args[1..];
+        // The library hands over `UID` only with a sub-command, but an empty list must not panic here either.
+        let rest = args.get(1..).unwrap_or_default();
         match sub.as_slice() {
             b"FETCH" => self.fetch(rest, true),
             b"STORE" => self.store(rest, true),
@@ -1002,6 +1118,12 @@ impl Connection<'_> {
             .collect())
     }
 
+    /// `FETCH`. A message is read, answered and sent before the next is looked at, and what one message is answered
+    /// with is held to `max-message` octets of sections (see [`fetch::answer`]), so what a command holds does not
+    /// grow with what the client names. A message that cannot be sent whole (above `max-message`, or with a NUL
+    /// where a literal may not have one) is answered with what can be, `NIL` for the sections, and does not end the
+    /// range: the command ends with `NO` after the last message, `[CANNOT]` when a NUL kept a section back and
+    /// `[LIMIT]` otherwise (RFC 9051 section 7.1).
     fn fetch(&mut self, args: &[Value], by_uid: bool) -> io::Result<Next> {
         let [set, spec] = args else {
             return self.bad("a message set and data items expected");
@@ -1020,7 +1142,11 @@ impl Connection<'_> {
         let read_only = self.selected.as_ref().is_none_or(|s| s.read_only);
         let marks = !read_only && items.iter().any(Item::marks_seen);
         let (shared, account) = (self.shared, self.who()?);
+        let mut withheld: Option<&str> = None;
         for index in indices {
+            if let Some(next) = self.interrupted() {
+                return Ok(next);
+            }
             let Some(entry) = self
                 .selected
                 .as_ref()
@@ -1029,23 +1155,30 @@ impl Connection<'_> {
             else {
                 continue;
             };
-            let content = if needs_content {
-                match shared.store.open(&account, entry.id) {
-                    Ok(reader) => match mail::read_all(reader, shared.settings.max_message) {
-                        Ok(Some(data)) => Some(data),
-                        Ok(None) => return self.no("LIMIT", "a message is too large to fetch"),
-                        Err(e) => return self.failed(e.into()),
-                    },
+            let (content, too_large) = if needs_content {
+                match self.content_of(&account, &entry) {
+                    Ok(read) => read,
                     // Removed by another session since the client last heard.
                     Err(StoreError::NoSuchMessage) => continue,
                     Err(e) => return self.failed(e),
                 }
             } else {
-                None
+                (None, false)
             };
+            let max = shared.settings.max_message;
+            let (mut out, whole, cause) =
+                answers(&items, &entry, content.as_deref(), too_large, max);
+            if let Some(cause) = cause {
+                withheld = match (withheld, cause) {
+                    (Some("CANNOT"), _) | (_, "CANNOT") => Some("CANNOT"),
+                    _ => Some(cause),
+                };
+            }
+            drop(content);
+            // A message that was not sent whole is not marked seen: the client has not read it.
             let mut flags = entry.flags;
             let mut changed = false;
-            if marks && !flags.contains(Flags::SEEN) {
+            if marks && whole && !flags.contains(Flags::SEEN) {
                 match shared
                     .store
                     .update_flags(&account, entry.id, Flags::SEEN, Flags::NONE)
@@ -1065,30 +1198,49 @@ impl Connection<'_> {
                     Err(e) => return self.failed(e),
                 }
             }
-            let mut out = Vec::with_capacity(items.len() + 1);
-            for item in &items {
-                match fetch::answer(item, &entry, flags, content.as_deref()) {
-                    Ok(answer) => out.push(answer),
-                    Err(Unsendable::Nul) => {
-                        return self.no("CANNOT", "a message holds a NUL, which cannot be sent");
+            // The flags changed by this fetch are part of its answer (RFC 9051 section 6.4.5, `BODY[<section>]`).
+            if changed {
+                if let Ok(answer) = fetch::answer(&Item::Flags, &entry, flags, None, &mut 0) {
+                    match out.iter_mut().find(|i| i.name == b"FLAGS") {
+                        Some(slot) => *slot = answer,
+                        None => out.push(answer),
                     }
                 }
             }
-            // The flags changed by this fetch are part of its answer (RFC 9051 section 6.4.5, `BODY[<section>]`).
-            if changed && !items.contains(&Item::Flags) {
-                if let Ok(answer) = fetch::answer(&Item::Flags, &entry, flags, None) {
-                    out.push(answer);
-                }
+            // `FETCH ()` is not a response; the `NO` at the end says what was not sent.
+            if out.is_empty() {
+                continue;
             }
             let sequence = u32::try_from(index + 1).unwrap_or(u32::MAX);
-            self.say(&Data::Fetch {
+            self.say_owned(Data::Fetch {
                 sequence,
                 items: out,
             })?;
             // A large answer goes out as it is made.
             self.flush()?;
         }
-        self.ok("FETCH completed")
+        match withheld {
+            Some(name) => self.no(name, "some messages could not be sent whole"),
+            None => self.ok("FETCH completed"),
+        }
+    }
+
+    /// The message of `entry` read whole, and whether it was too large to be (above `max-message`, by what the store
+    /// says or by what was read).
+    fn content_of(
+        &self,
+        account: &Account,
+        entry: &Entry,
+    ) -> Result<(Option<Vec<u8>>, bool), StoreError> {
+        let max = self.shared.settings.max_message;
+        if entry.size > max {
+            return Ok((None, true));
+        }
+        let reader = self.shared.store.open(account, entry.id)?;
+        Ok(match mail::read_all(reader, max, entry.size)? {
+            Some(data) => (Some(data), false),
+            None => (None, true),
+        })
     }
 
     fn store(&mut self, args: &[Value], by_uid: bool) -> io::Result<Next> {
@@ -1131,8 +1283,48 @@ impl Connection<'_> {
             b"+FLAGS" => (wanted, Flags::NONE),
             _ => (Flags::NONE, wanted),
         };
-        let (shared, account) = (self.shared, self.who()?);
-        for index in indices {
+        let account = self.who()?;
+        // A chunk at a time, with a look at the clock and the stop flag between chunks. Each chunk is one call of
+        // `change_flags`, which is the one place that talks to the store: a batch call there serves a whole chunk.
+        for chunk in indices.chunks(STORE_CHUNK) {
+            if let Some(next) = self.interrupted() {
+                return Ok(next);
+            }
+            let changed = match self.change_flags(&account, chunk, add, remove) {
+                Ok(changed) => changed,
+                Err(e) => return self.failed(e),
+            };
+            for (index, entry, flags) in changed {
+                if !silent || by_uid {
+                    let mut items = Vec::new();
+                    if by_uid {
+                        items.extend(fetch::answer(&Item::Uid, &entry, flags, None, &mut 0).ok());
+                    }
+                    if !silent {
+                        items.extend(fetch::answer(&Item::Flags, &entry, flags, None, &mut 0).ok());
+                    }
+                    if !items.is_empty() {
+                        let sequence = u32::try_from(index + 1).unwrap_or(u32::MAX);
+                        self.say(&Data::Fetch { sequence, items })?;
+                    }
+                }
+            }
+        }
+        self.ok("STORE completed")
+    }
+
+    /// Set and clear flags of the messages at `indices` of the selected mailbox, and say what each has then, in
+    /// order. A message another session removed is left out. This is the only call of the store that changes
+    /// flags for `STORE`.
+    fn change_flags(
+        &mut self,
+        account: &Account,
+        indices: &[usize],
+        add: Flags,
+        remove: Flags,
+    ) -> Result<Vec<(usize, Entry, Flags)>, StoreError> {
+        let mut changed = Vec::with_capacity(indices.len());
+        for &index in indices {
             let Some(entry) = self
                 .selected
                 .as_ref()
@@ -1141,10 +1333,14 @@ impl Connection<'_> {
             else {
                 continue;
             };
-            let flags = match shared.store.update_flags(&account, entry.id, add, remove) {
+            let flags = match self
+                .shared
+                .store
+                .update_flags(account, entry.id, add, remove)
+            {
                 Ok(flags) => flags,
                 Err(StoreError::NoSuchMessage) => continue,
-                Err(e) => return self.failed(e),
+                Err(e) => return Err(e),
             };
             if let Some(e) = self
                 .selected
@@ -1153,21 +1349,9 @@ impl Connection<'_> {
             {
                 e.flags = flags;
             }
-            if !silent || by_uid {
-                let mut items = Vec::new();
-                if by_uid {
-                    items.extend(fetch::answer(&Item::Uid, &entry, flags, None).ok());
-                }
-                if !silent {
-                    items.extend(fetch::answer(&Item::Flags, &entry, flags, None).ok());
-                }
-                if !items.is_empty() {
-                    let sequence = u32::try_from(index + 1).unwrap_or(u32::MAX);
-                    self.say(&Data::Fetch { sequence, items })?;
-                }
-            }
+            changed.push((index, entry, flags));
         }
-        self.ok("STORE completed")
+        Ok(changed)
     }
 
     fn search(&mut self, tag: &str, args: &[Value], by_uid: bool) -> io::Result<Next> {
@@ -1208,6 +1392,9 @@ impl Connection<'_> {
                 );
             }
             Err(SearchError::Syntax) => return self.bad("not a search"),
+            Err(SearchError::Limit) => {
+                return self.no("LIMIT", "a search text may be at most 1024 octets long");
+            }
         };
         let Some(selected) = self.selected.as_ref() else {
             return self.bad("no mailbox is selected");
@@ -1216,9 +1403,14 @@ impl Connection<'_> {
         let count = u32::try_from(selected.entries.len()).unwrap_or(u32::MAX);
         let star_uid = selected.star_uid();
         let mut ids = Vec::new();
-        for (index, entry) in selected.entries.iter().enumerate() {
+        // The list is copied so that the checks of `interrupted` can borrow the connection between messages.
+        let entries = selected.entries.clone();
+        for (index, entry) in entries.iter().enumerate() {
+            if let Some(next) = self.interrupted() {
+                return Ok(next);
+            }
             let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
-            let content = Lazy::new(|| read_message(shared, &account, entry.id));
+            let content = Lazy::new(|| read_message(shared, &account, entry));
             let target = Target {
                 number,
                 entry,
@@ -1290,7 +1482,18 @@ fn account_of(name: &str) -> Option<Account> {
 
 #[cfg(test)]
 mod tests {
-    use super::wildcard;
+    use super::{PlainSignIn, wildcard};
+
+    #[test]
+    fn a_plain_sign_in_prints_no_name() {
+        let who = PlainSignIn {
+            authcid: "hunter2-in-the-name-field".into(),
+            authzid: Some("other-secret-name".into()),
+        };
+        let text = format!("{who:?} {who:#?}");
+        assert!(!text.contains("hunter2") && !text.contains("other-secret"));
+        assert!(text.contains("redacted"));
+    }
 
     #[test]
     fn list_patterns_match_inbox() {
