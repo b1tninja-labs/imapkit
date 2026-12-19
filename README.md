@@ -1,7 +1,7 @@
 # imapkit
 
 A sans-I/O IMAP protocol library in Rust: `IMAP4rev2` (RFC 9051), with what a client needs for `IMAP4rev1` servers,
-and the protocol of a server, plus `imapkit-server`, a host that serves one mailbox from a delivery store.
+and the protocol of a server, plus `imapkit-server`, a host that serves the folders of an account from a delivery store.
 `no_std` + `alloc`, no `unsafe`, no third-party dependency. Not published; early.
 
 ## What works
@@ -29,8 +29,10 @@ and the protocol of a server, plus `imapkit-server`, a host that serves one mail
 - Nothing has been run against another implementation, over real TLS or through a real DEFLATE stream.
 - No `LIST-STATUS`, `SORT`, `THREAD`, `QUOTA`, `ACL` or `METADATA`; the server answers any command it does not know
   with `BAD`, and an application cannot add one.
-- `imapkit-server` serves INBOX only: no `CREATE`, `APPEND`, `COPY` or `MOVE`, no keywords, no SCRAM, no `CONDSTORE`,
-  `QRESYNC` or `BINARY`; `\Recent` is always 0. Other sessions' changes are reported at `NOOP`, `CHECK`, `EXPUNGE`
+- `imapkit-server` serves every folder of the account in a flat namespace (delimiter `NIL`, so `a/b` is a name, not a
+  child of `a`) with `CREATE`, `DELETE`, `RENAME` (not `INBOX`), `APPEND`, `COPY` and `MOVE`; no keywords, no
+  persistent subscriptions (every folder is subscribed), no internal date kept, no SCRAM, no `CONDSTORE`, `QRESYNC`,
+  `BINARY`, `LITERAL+` or `MULTIAPPEND`; `\Recent` is always 0. Other sessions' changes are reported at `NOOP`, `CHECK`, `EXPUNGE`
   and `IDLE` polls only. It has not been tried with a real mail client and has not had a security review.
 - The limits of each milestone are in [PLAN.md](PLAN.md).
 
@@ -117,6 +119,7 @@ The settings file is lines of `key value`; `#` starts a comment; an unknown or r
 | `trusted-networks` | CIDR networks, IPv4 or IPv6, separated by commas or spaces (at most 64; bits past the prefix must be zero and a prefix of 0 is refused): connections from them are neither delayed nor counted for failed sign-ins (see below) | none |
 | `max-connections`, `max-per-peer` | Connection limits | 100, 10 |
 | `max-messages` | Messages listed per mailbox | 20000 |
+| `max-append` | Largest message `APPEND` takes, in octets (4096 to 268435456); the bound is the smaller of this and `max-message` | 33554432 |
 
 Failed sign-ins slow, and refuse nothing: after `auth-failures-per-window` failures of one account from one address,
 that account's `LOGIN` and `AUTHENTICATE` attempts from there wait 1 s, 2 s, 4 s ... up to 15 s each (never more than

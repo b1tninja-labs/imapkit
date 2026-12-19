@@ -53,6 +53,29 @@ being one without a security layer: RFC 4422 appendix A (`EXTERNAL`), RFC 4616 s
 section 1 (`ANONYMOUS`), RFC 2195 section 2 (`CRAM-MD5`), RFC 5802 section 5.2 (`SCRAM`), RFC 7628 section 3
 (`OAUTHBEARER`).
 
+## What the server host takes from RFC 9051 (folders, `APPEND`, `COPY`, `MOVE`, `EXPUNGE`)
+
+Read with the primarysource tools, 2026-12-19, for `imapkit-server`:
+
+| Section | What the host does with it |
+|---|---|
+| 6.3.2 `SELECT` | `[CLOSED]` when a selection replaces another; a failed `SELECT` leaves nothing selected. |
+| 6.3.4 `CREATE`, 6.3.5 `DELETE` | `INBOX` exists (`ALREADYEXISTS`); `INBOX` is not deleted; a folder with messages is refused with a plain `NO`, because the store removes only empty folders. A folder another session has selected here is `INUSE`. |
+| 6.3.6 `RENAME` | Paragraph 6 lets a server refuse to rename `INBOX`: it is `NO [CANNOT]`, because the store cannot move the maildrop atomically. A rename moves the messages, UIDs and UIDVALIDITY. |
+| 6.3.8 `UNSUBSCRIBE`, 6.3.9 `LIST` | Every folder is subscribed for good: `LSUB` is `LIST`, `UNSUBSCRIBE` of a folder is `NO [CANNOT]`. A pattern that cannot be matched (over 512 octets) is no answer and no error. `INBOX` is listed. |
+| 6.3.10 `NAMESPACE` | One personal namespace, prefix empty, delimiter `NIL`. |
+| 6.3.11 `STATUS` | Over any folder. |
+| 6.3.12 `APPEND` | `TRYCREATE`, `APPENDUID`, no partial message, `EXISTS` for the selected folder. The internal date is read and checked but not kept (the store stamps arrival): a deviation from the SHOULD, told in the roadmap (D7). |
+| 6.4.1 `CLOSE`, 6.4.2 `UNSELECT`, 6.4.3 `EXPUNGE`, 6.4.9 `UID` | `CLOSE` removes without untagged `EXPUNGE`; `UID EXPUNGE` names the messages it may remove. The store re-reads the flags under its lock, so a message that is no longer `\Deleted` stays. |
+| 6.4.7 `COPY` | All or nothing: the copies made before a failure are removed again (best effort, since the store has no batch); if one cannot be removed the answer is `NO [SERVERBUG]` and says how many are left. `TRYCREATE`, `COPYUID`. |
+| 6.4.8 `MOVE` | May stop part way: what moved is told (`COPYUID` before the `EXPUNGE`s), and the command ends `NO`. A move into the selected folder is a copy at the end and the original removed. |
+| 7.1 codes | `ALREADYEXISTS`, `CANNOT`, `INUSE`, `LIMIT`, `NONEXISTENT`, `OVERQUOTA`, `SERVERBUG`, `TRYCREATE`, `UNAVAILABLE`, `APPENDUID`, `COPYUID`, `CLOSED`. RFC 9051 has no `TOOBIG`: an over-size message is `LIMIT`. |
+| 7.5.1 `EXPUNGE` | Numbers are those at the moment of each removal; none is sent during `FETCH`, `STORE` or `SEARCH`. |
+
+RFC 4315 (`APPENDUID`, `COPYUID`, `UID EXPUNGE`), RFC 6851 (`MOVE`) and RFC 7888 (`LITERAL-`, advertised only when
+the bound on a message is at least 4096 octets) are as in the spine. Not offered: `LITERAL+`, `BINARY`, `CHILDREN`,
+`LIST-EXTENDED`, `LIST-STATUS`, `MULTIAPPEND`, `APPENDLIMIT`.
+
 ## Deliberately out of scope
 
 | RFC | Title | Why |

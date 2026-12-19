@@ -10,7 +10,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 6 | 0 |
-| M5 | A server host: `imapkit-server` | 48 | 0 |
+| M5 | A server host: `imapkit-server` | 100 | 0 |
 
 ## Order across the mail family
 
@@ -134,7 +134,7 @@ The same grammar from the other end.
 ## M5: A server host
 
 `crates/imapkit-server` runs the M4 state machine over sockets, with accounts from `mxkit_host::Identity` and mail
-from `mxkit_host::MailStore` (the store smtpkit delivers into). One mailbox, INBOX.
+from `mxkit_host::MailStore` (the store smtpkit delivers into). Every folder of the account, in a flat namespace.
 
 | Status | Obligation | Anchor | Test |
 |---|---|---|---|
@@ -146,7 +146,36 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). One mailbox, INB
 | [ok] | `imap.host.select-fetch-expunge`: Mail delivered into the store is selected, fetched, flagged and expunged, and the file goes only at EXPUNGE or CLOSE. | RFC 9051 §6.4.3 | `crates/imapkit-server/tests/server.rs::delivered_mail_is_read_flagged_and_expunged` |
 | [ok] | `imap.host.examine`: An examined mailbox refuses STORE and EXPUNGE and CLOSE removes nothing. | RFC 9051 §6.3.3 | `crates/imapkit-server/tests/server.rs::an_examined_mailbox_cannot_be_changed` |
 | [ok] | `imap.host.uids`: UIDs and UIDVALIDITY last across a restart and a removed message's UID is not reused. | RFC 9051 §2.3.1.1 | `crates/imapkit-server/tests/server.rs::uids_and_their_validity_last_across_restarts` |
-| [ok] | `imap.host.one-mailbox`: Only INBOX exists: other names answer NO [NONEXISTENT], and CREATE, DELETE, RENAME, APPEND and COPY answer NO [CANNOT]. | RFC 9051 §7.1 | `crates/imapkit-server/tests/server.rs::only_the_inbox_exists` |
+| [ok] | `imap.host.folders`: CREATE, LIST, LSUB, STATUS, SELECT, EXAMINE and DELETE work over every folder of the account; the namespace is flat (delimiter NIL), INBOX is neither created nor deleted, a folder with messages is not deleted, and a folder made again has a new UIDVALIDITY. | RFC 9051 §6.3.4, §6.3.5, §6.3.9 | `crates/imapkit-server/tests/folders.rs::folders_are_made_listed_selected_and_removed` |
+| [ok] | `imap.host.names`: Names are checked: empty, over 255 octets, a control or bidi character, malformed modified UTF-7, and a CR in a literal are refused (BAD or NO [CANNOT]); UTF-7 and UTF-8 (after ENABLE IMAP4rev2) name the same folder. | RFC 9051 §5.1, Appendix A | `crates/imapkit-server/tests/folders.rs::mailbox_names_are_checked` |
+| [ok] | `imap.host.rename`: RENAME keeps messages, UIDs and UIDVALIDITY, does not touch a folder whose name begins with the old name and a slash, refuses INBOX, an existing target and a folder selected here. | RFC 9051 §6.3.6 | `crates/imapkit-server/tests/folders.rs::a_folder_is_renamed_with_its_messages_uids_and_validity` |
+| [ok] | `imap.host.rename-unsupported`: A store that cannot rename, or fails, is answered NO [CANNOT] or NO [UNAVAILABLE] with none of its text. | RFC 9051 §7.1 | `crates/imapkit-server/tests/folders.rs::a_store_that_cannot_rename_is_a_refusal_not_a_failure` |
+| [ok] | `imap.host.subscribe`: Every folder stays subscribed: SUBSCRIBE of a folder is OK, of none is NO [NONEXISTENT], UNSUBSCRIBE of a folder is NO [CANNOT], and LSUB lists all. | RFC 9051 §6.3.7, §6.3.8 | `crates/imapkit-server/tests/folders.rs::every_folder_is_subscribed_and_none_can_be_unsubscribed` |
+| [ok] | `imap.host.folder-gone`: A session whose selected folder another session deleted, renamed or made again is told BYE at its next look and closed. | RFC 9051 §7.1.5 | `crates/imapkit-server/tests/folders.rs::a_session_that_has_a_folder_selected_is_told_when_it_goes` |
+| [ok] | `imap.host.folder-notices`: What another session moves out of or into a folder is told at the next NOOP, and a new folder is listed at once. | RFC 9051 §7.5.1 | `crates/imapkit-server/tests/folders.rs::another_session_sees_what_one_does_to_a_folder_at_its_next_command` |
+| [ok] | `imap.host.append`: APPEND stores the message with its flags, takes a valid date, answers APPENDUID with the UIDVALIDITY and UID, and ignores keywords and \Recent as STORE does. | RFC 9051 §6.3.12; RFC 4315 §3 | `crates/imapkit-server/tests/append.rs::a_message_is_appended_with_its_flags_and_the_uid_is_answered` |
+| [ok] | `imap.host.append-selected`: APPEND into the selected folder announces EXISTS before the tagged OK. | RFC 9051 §6.3.12 | `crates/imapkit-server/tests/append.rs::an_appended_message_to_the_selected_folder_is_announced_before_the_answer` |
+| [ok] | `imap.host.append-literal`: LITERAL- is announced and LITERAL+ is not; a literal sent at once is taken up to 4096 octets, and a message over the bound is refused before its octets are read, with nothing stored. | RFC 7888 §3, §4 | `crates/imapkit-server/tests/append.rs::a_literal_that_is_not_waited_for_is_taken_and_one_that_is_too_large_is_refused` |
+| [ok] | `imap.host.append-bound`: The bound on an APPEND is the smaller of max-append and max-message. | RFC 9051 §6.3.12 | `crates/imapkit-server/tests/append.rs::the_bound_on_an_append_is_the_smaller_of_the_two_settings` |
+| [ok] | `imap.host.append-refused`: APPEND refuses a missing folder with TRYCREATE, a bad name, a bad date, a flag list after the date, an empty message, a binary literal and a NUL in the message, and stores nothing. | RFC 9051 §6.3.12 | `crates/imapkit-server/tests/append.rs::append_is_refused_for_what_cannot_be_stored` |
+| [ok] | `imap.host.append-errors`: The errors of the store are answered LIMIT, OVERQUOTA, CANNOT, TRYCREATE and UNAVAILABLE, and the session goes on. | RFC 9051 §7.1 | `crates/imapkit-server/tests/append.rs::what_the_store_refuses_is_said_with_the_code_that_fits` |
+| [ok] | `imap.host.copy`: COPY and UID COPY leave the original, keep the flags and answer COPYUID; EXAMINE allows a copy. | RFC 9051 §6.4.7; RFC 4315 §3 | `crates/imapkit-server/tests/transfer.rs::copy_leaves_the_original_and_answers_the_uids` |
+| [ok] | `imap.host.copy-refused`: COPY to a folder that is not there is NO [TRYCREATE] whatever the set, a bad name is NO [CANNOT] or BAD, and COPY with nothing selected is BAD. | RFC 9051 §6.4.7 | `crates/imapkit-server/tests/transfer.rs::copy_to_a_folder_that_is_not_there_or_not_a_name_is_refused` |
+| [ok] | `imap.host.copy-selected`: COPY into the selected folder announces EXISTS before COPYUID. | RFC 9051 §6.4.7 | `crates/imapkit-server/tests/transfer.rs::copy_to_the_selected_folder_announces_the_new_messages` |
+| [ok] | `imap.host.copy-rollback`: A COPY that fails part way removes the copies already made (best effort) and answers the error. | RFC 9051 §6.4.7 | `crates/imapkit-server/tests/transfer.rs::a_copy_that_fails_part_way_leaves_nothing_behind` |
+| [ok] | `imap.host.copy-rollback-failed`: A COPY whose copies cannot all be removed says NO [SERVERBUG] and how many are left, without the store's text. | RFC 9051 §7.1 | `crates/imapkit-server/tests/transfer.rs::a_copy_that_cannot_be_undone_says_how_many_copies_are_left` |
+| [ok] | `imap.host.copy-stop`: A stop during COPY removes the copies made. | AGENTS.md invariant 4 | `crates/imapkit-server/tests/transfer.rs::a_stop_during_a_copy_removes_the_copies_made` |
+| [ok] | `imap.host.move`: MOVE and UID MOVE move messages with their flags, answer an untagged OK [COPYUID] before the EXPUNGE responses, and are refused for a read-only selection or a missing folder. | RFC 9051 §6.4.8; RFC 6851 §3 | `crates/imapkit-server/tests/transfer.rs::move_moves_and_answers_copyuid_before_the_expunges` |
+| [ok] | `imap.host.move-same`: MOVE into the selected folder is a copy at the end and the original gone, with COPYUID and the new count. | RFC 9051 §6.4.8 | `crates/imapkit-server/tests/transfer.rs::a_move_into_the_selected_folder_is_a_copy_at_the_end_and_the_original_gone` |
+| [ok] | `imap.host.move-partial`: A MOVE that fails part way reports what moved (COPYUID, EXPUNGE) and ends NO; one that fails first is NO alone. | RFC 9051 §6.4.8 | `crates/imapkit-server/tests/transfer.rs::a_move_that_fails_part_way_says_what_moved_and_ends_no` |
+| [ok] | `imap.host.transfer-gone`: A message another session removed meanwhile is neither copied nor moved, and that is no error. | RFC 9051 §6.4.7 | `crates/imapkit-server/tests/transfer.rs::a_message_removed_by_another_session_is_not_copied_or_moved` |
+| [ok] | `imap.host.expunge-numbers`: EXPUNGE numbers each response at the moment of its removal, in any folder, and a read-only selection is refused. | RFC 9051 §7.5.1 | `crates/imapkit-server/tests/transfer.rs::expunge_removes_what_is_deleted_and_numbers_the_responses_as_it_goes` |
+| [ok] | `imap.host.uid-expunge`: UID EXPUNGE removes only the messages named that are \Deleted. | RFC 4315 §2.1 | `crates/imapkit-server/tests/transfer.rs::uid_expunge_removes_only_the_uids_named_that_are_deleted` |
+| [ok] | `imap.host.uid-expunge-only`: UID EXPUNGE hands the store only the messages it names, in one call. | RFC 4315 §2.1 | `crates/imapkit-server/tests/transfer.rs::uid_expunge_hands_the_store_only_the_messages_it_names` |
+| [ok] | `imap.host.close`: CLOSE removes what is \Deleted without a response, UNSELECT removes nothing, and a read-only CLOSE removes nothing. | RFC 9051 §6.4.1, §6.4.2 | `crates/imapkit-server/tests/transfer.rs::close_removes_what_is_deleted_without_a_word_and_unselect_does_not` |
+| [ok] | `imap.host.expunge-race-flag`: A message flagged \Deleted after the session looked is not removed by its EXPUNGE. | RFC 9051 §6.4.3 | `crates/imapkit-server/tests/transfer.rs::a_message_flagged_after_the_session_looked_is_not_removed_by_it` |
+| [ok] | `imap.host.expunge-race-clear`: A message whose \Deleted another session cleared after the session looked is not removed, and the next NOOP tells the new flags. | RFC 9051 §6.4.3 | `crates/imapkit-server/tests/transfer.rs::expunge_cannot_remove_a_message_whose_flag_was_cleared_after_the_session_looked` |
+| [ok] | `imap.host.expunge-unsupported`: A store that cannot expunge is NO [CANNOT], and nothing is removed. | RFC 9051 §7.1 | `crates/imapkit-server/tests/transfer.rs::a_store_that_cannot_expunge_is_a_refusal` |
 | [ok] | `imap.host.search`: SEARCH keys over flags, headers, bodies, sizes, dates and sets; ESEARCH after ENABLE IMAP4rev2. | RFC 9051 §6.4.4 | `crates/imapkit-server/tests/server.rs::search_finds_by_flag_header_body_and_date` |
 | [ok] | `imap.host.sections`: FETCH sections reach into multiparts and BODYSTRUCTURE describes them. | RFC 9051 §6.4.5 | `crates/imapkit-server/tests/server.rs::sections_reach_into_a_multipart_message` |
 | [ok] | `imap.host.client`: The strict sans-I/O client reads the envelope and body structure the server wrote. | RFC 9051 §7.5.2 | `crates/imapkit-server/tests/server.rs::the_imapkit_client_reads_what_the_server_writes` |
@@ -199,11 +228,11 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). One mailbox, INB
 | [ok] | `imap.host.login-wait`: the wait a throttle imposes is not taken out of the login time. | AGENTS.md invariant 4 | `crates/imapkit-server/tests/server.rs::a_correct_password_is_not_lost_to_the_login_timeout_for_a_throttle` |
 | [ok] | `imap.host.fetch-memory`: one FETCH holds a bounded amount of memory (the message, one section copy and its encoding) whatever it names; one message is answered with at most max-message octets of sections, the rest is NIL and the command ends NO [LIMIT]. | RFC 9051 §7.1 | `crates/imapkit-server/tests/server.rs::one_fetch_holds_a_bounded_amount_of_memory_whatever_it_names` |
 | [ok] | `imap.host.fetch-budget`: what one message is answered with is limited, the rest is NIL, and the message is not marked seen. | RFC 9051 §9 | `crates/imapkit-server/tests/server.rs::what_one_message_is_answered_with_is_limited_and_the_rest_is_nil` |
-| [ok] | `imap.host.expunge-recheck`: EXPUNGE, UID EXPUNGE and CLOSE read the flags again under the maildrop lock and remove nothing that is no longer \Deleted. | RFC 9051 §6.4.3 | `crates/imapkit-server/tests/server.rs::expunge_close_and_uid_expunge_leave_a_message_that_is_no_longer_deleted` |
-| [ok] | `imap.host.expunge-batch`: EXPUNGE removes all the messages in one call of the maildrop. | RFC 9051 §6.4.3 | `crates/imapkit-server/tests/server.rs::expunge_removes_all_in_one_call` |
+| [ok] | `imap.host.expunge-recheck`: EXPUNGE, UID EXPUNGE and CLOSE name the messages they saw as \Deleted to one conditional `expunge` of the store, which reads the flags again under its lock and removes nothing that is no longer \Deleted. | RFC 9051 §6.4.3 | `crates/imapkit-server/tests/server.rs::expunge_close_and_uid_expunge_leave_a_message_that_is_no_longer_deleted` |
+| [ok] | `imap.host.expunge-batch`: EXPUNGE removes all the messages in one call of the store. | RFC 9051 §6.4.3 | `crates/imapkit-server/tests/server.rs::expunge_removes_all_in_one_call` |
 | [ok] | `imap.host.stop-mid-command`: a stop ends FETCH, SEARCH and STORE between messages, and EXPUNGE before it removes anything. | AGENTS.md invariant 4 | `crates/imapkit-server/tests/server.rs::a_stop_ends_a_long_command_between_messages` |
 | [ok] | `imap.host.store-batch`: STORE hands the store a chunk of 64 messages at a time in one `update_flags_many` call, not one `update_flags` call for each, and a stop ends it between chunks. | AGENTS.md invariant 4 | `crates/imapkit-server/tests/server.rs::store_changes_a_chunk_of_messages_in_one_call_of_the_store` |
-| [ok] | `imap.host.stop-expunge`: a stop during EXPUNGE removes nothing. | AGENTS.md invariant 4 | `crates/imapkit-server/tests/server.rs::a_stop_during_expunge_removes_nothing` |
+| [ok] | `imap.host.stop-expunge`: a stop before the store is asked to EXPUNGE removes nothing. | AGENTS.md invariant 4 | `crates/imapkit-server/tests/server.rs::a_stop_during_expunge_removes_nothing` |
 | [ok] | `imap.host.idle-mid-command`: a command that outlasts the idle timeout ends the session. | RFC 9051 §5.4 | `crates/imapkit-server/tests/server.rs::a_command_that_outlasts_the_idle_timeout_ends_the_session` |
 | [ok] | `imap.host.search-needle`: a SEARCH text longer than 1024 octets is refused with NO [LIMIT]. | RFC 9051 §7.1 | `crates/imapkit-server/tests/server.rs::a_search_text_is_bounded` |
 | [ok] | `imap.host.search-linear`: a text is found in one pass whatever the lengths, ignoring ASCII case. | RFC 9051 §6.4.4 | `crates/imapkit-server/src/search.rs::a_long_needle_over_a_long_text_is_one_pass` |
@@ -232,7 +261,7 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). One mailbox, INB
   when a third host needs them.
   Since 2026-12-16 `guard.rs` and `network.rs` are byte-identical with those of `pop3kit-server` (its D7): change both
   together.
-- **D7. What the host does not do.** One mailbox (no CREATE, APPEND, COPY, MOVE); no keywords (a keyword in STORE is
+- **D7. What the host does not do.** A flat namespace (the delimiter is NIL; `a/b` is a name, not a child of `a`); INBOX cannot be renamed; every folder is always subscribed; APPEND checks the internal date but the store stamps arrival (the RFC's SHOULD is not met); COPY is all or nothing only by removing the copies made (a failed removal is told as NO [SERVERBUG]), MOVE may stop part way as RFC 9051 §6.4.8 allows; no `LITERAL+`, `MULTIAPPEND` or `APPENDLIMIT`; no keywords (a keyword in STORE is
   ignored) and `\Recent` is always 0; no SCRAM (the users file holds SCRAM verifiers, which allow password checks only);
   no `CONDSTORE`, `QRESYNC` or `BINARY`. Changes made by other sessions are reported at NOOP, CHECK, EXPUNGE and on the
   IDLE poll, not between other commands. Not tried with a real mail client, and not security-reviewed.
