@@ -63,6 +63,10 @@ pub struct Settings {
     pub poll_interval: Duration,
     /// The most octets of one message that are read into memory to answer a command about its content.
     pub max_message: u64,
+    /// The most octets of one message that `APPEND` takes. A longer literal is refused before it is sent; the
+    /// bound in force is the smaller of this and `max_message`, as a message that cannot be fetched whole is one
+    /// that should not be kept.
+    pub max_append: usize,
 }
 
 /// A configuration that was not taken. No value of the file is quoted.
@@ -128,6 +132,12 @@ pub(crate) fn is_loopback(address: IpAddr) -> bool {
 }
 
 impl Settings {
+    /// The most octets of one appended message: `max-append`, and never more than `max-message`.
+    pub(crate) fn append_bound(&self) -> usize {
+        let message = usize::try_from(self.max_message).unwrap_or(usize::MAX);
+        self.max_append.min(message)
+    }
+
     /// Read a configuration. Empty lines and lines whose first character is `#` are ignored; there are no comments
     /// after a value. An unknown key, a second use of a key that may occur once and a bad value are errors.
     ///
@@ -151,6 +161,7 @@ impl Settings {
     /// | `max-messages` | 1 to 200000 | 20000 |
     /// | `poll-interval` | seconds between looks at the store during `IDLE`, 1 to 3600 | 5 |
     /// | `max-message` | octets, 1024 to 1073741824: the largest message read into memory to be fetched or searched | 33554432 |
+    /// | `max-append` | octets, 4096 to 268435456: the largest message `APPEND` takes (a literal over it is refused before it is sent; never more than `max-message`); each connection may hold up to twice this while a literal arrives | 33554432 |
     ///
     /// # Errors
     ///
@@ -211,6 +222,7 @@ impl Default for Draft {
                 max_messages: 20_000,
                 poll_interval: Duration::from_secs(5),
                 max_message: 32 << 20,
+                max_append: 32 << 20,
             },
         }
     }
@@ -241,6 +253,7 @@ impl Draft {
             "max-messages" => s.max_messages = number(value, &(1..=MAX_MESSAGES_CEILING))?,
             "poll-interval" => s.poll_interval = Duration::from_secs(number(value, &(1..=3600))?),
             "max-message" => s.max_message = number(value, &(1024..=(1 << 30)))?,
+            "max-append" => s.max_append = number(value, &(4096..=(1 << 28)))?,
             _ => return Err("an unknown key"),
         }
         Ok(())

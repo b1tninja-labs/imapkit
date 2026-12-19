@@ -5,8 +5,10 @@
 //! * [`Host`]: the listeners and their connections.
 //! * [`tls`]: the certificate the server presents.
 //!
-//! The maildrop is the one mailbox, `INBOX`. Flags are kept in the store at once, and a message is removed from the
-//! store only when `EXPUNGE` or `CLOSE` asks, through the maildrop lock, which is held for that call alone.
+//! The account's folders are one flat namespace (the delimiter is `NIL`), with `INBOX` the delivery folder. Flags are
+//! kept in the store at once, and a message is removed from the store only when `EXPUNGE`, `UID EXPUNGE` or `CLOSE`
+//! asks, in one call that names the messages the session saw as `\Deleted` and that the store removes only if they
+//! still are.
 
 mod config;
 mod fetch;

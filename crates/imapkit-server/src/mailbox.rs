@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::time::SystemTime;
 
-use mxkit_host::{Flags, Message, MessageId};
+use mxkit_host::{Flags, Folder, Message, MessageId};
 
 /// The flags the store keeps, with their names (RFC 9051 section 2.3.2). The store has no room for keywords.
 pub(crate) const SYSTEM_FLAGS: [(&str, Flags); 5] = [
@@ -80,6 +80,11 @@ impl From<&Message> for Entry {
 /// The mailbox a session has selected: message number `n` is `entries[n - 1]`.
 #[derive(Debug)]
 pub(crate) struct Selected {
+    /// Which folder of the account it is.
+    pub(crate) folder: Folder,
+    /// The folder's UIDVALIDITY when it was selected. A folder that is deleted and made again has another, and the
+    /// UIDs this session holds then mean nothing.
+    pub(crate) uid_validity: u32,
     pub(crate) read_only: bool,
     pub(crate) uid_next: u32,
     pub(crate) entries: Vec<Entry>,
@@ -141,6 +146,44 @@ pub(crate) fn internal_date(time: SystemTime) -> String {
     let (y, mo, d, h, mi, s) = civil(time);
     let month = MONTHS[usize::from(mo.clamp(1, 12)) - 1];
     format!("{d:2}-{month}-{y:04} {h:02}:{mi:02}:{s:02} +0000")
+}
+
+/// Whether `text` is a `date-time` as `APPEND` takes it, `" 7-Feb-1994 21:52:25 -0800"` without the quotes: the day
+/// in two places with a space for a leading zero, the month's name, four digits of year, the time, and a zone of a
+/// sign and four digits (RFC 9051 section 9, `date-time`).
+pub(crate) fn valid_date_time(text: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(text) else {
+        return false;
+    };
+    let b = text.as_bytes();
+    if b.len() != 26 {
+        return false;
+    }
+    let digits = |from: usize, to: usize| b[from..to].iter().all(u8::is_ascii_digit);
+    let number = |from: usize, to: usize| text[from..to].parse::<u32>().ok();
+    let day = if b[0] == b' ' {
+        number(1, 2).filter(|_| digits(1, 2))
+    } else {
+        number(0, 2).filter(|_| digits(0, 2))
+    };
+    let punctuation = b[2] == b'-'
+        && b[6] == b'-'
+        && b[11] == b' '
+        && b[14] == b':'
+        && b[17] == b':'
+        && b[20] == b' '
+        && matches!(b[21], b'+' | b'-');
+    punctuation
+        && day.is_some_and(|d| (1..=31).contains(&d))
+        && month_number(&text[3..6]).is_some()
+        && digits(7, 11)
+        && digits(12, 14)
+        && digits(15, 17)
+        && digits(18, 20)
+        && digits(22, 26)
+        && number(12, 14).is_some_and(|h| h < 24)
+        && number(15, 17).is_some_and(|m| m < 60)
+        && number(18, 20).is_some_and(|s| s <= 60)
 }
 
 /// What a client has to be told after the mailbox moved on.
@@ -245,6 +288,35 @@ mod tests {
         );
         assert_eq!(month_number("sEp"), Some(9));
         assert_eq!(month_number("Sept"), None);
+    }
+
+    #[test]
+    fn an_append_date_is_read_strictly() {
+        for good in [
+            " 7-Feb-1994 21:52:25 -0800",
+            "17-Feb-1994 21:52:25 +0000",
+            "31-dec-2008 23:59:60 +1400",
+        ] {
+            assert!(valid_date_time(good.as_bytes()), "{good}");
+        }
+        for bad in [
+            "",
+            "7-Feb-1994 21:52:25 -0800",
+            "00-Feb-1994 21:52:25 -0800",
+            "32-Feb-1994 21:52:25 -0800",
+            " 7-Fob-1994 21:52:25 -0800",
+            " 7-Feb-199a 21:52:25 -0800",
+            " 7-Feb-1994 24:52:25 -0800",
+            " 7-Feb-1994 21:60:25 -0800",
+            " 7-Feb-1994 21:52:61 -0800",
+            " 7-Feb-1994 21:52:25 0800 ",
+            " 7-Feb-1994 21:52:25 -08:0",
+            "+7-Feb-1994 21:52:25 -0800",
+            " 7/Feb/1994 21:52:25 -0800",
+        ] {
+            assert!(!valid_date_time(bad.as_bytes()), "{bad}");
+        }
+        assert!(!valid_date_time(&[0xff; 26]));
     }
 
     #[test]

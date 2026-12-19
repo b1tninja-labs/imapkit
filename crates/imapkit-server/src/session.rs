@@ -2,7 +2,7 @@
 //!
 //! Nothing a client sends is logged: a password is often typed where a name belongs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 
 use imapkit::sasl::PlainRequest;
 use imapkit::{
-    Code, CommandLine, Data, Esearch, Limits, MailboxList, MailboxStatus, Namespace, Namespaces,
-    Server, ServerConfig, ServerEvent, Status, Transport, Value, decode_mailbox_name,
+    Code, CommandLine, Data, Esearch, Limits, MailboxList, Server, ServerConfig, ServerEvent,
+    Status, Transport, Value, decode_mailbox_name, encode_mailbox_name,
 };
 use mxkit_core::base64;
-use mxkit_host::{Account, Flags, Folder, MessageId, StoreError, Verdict};
+use mxkit_host::{Account, Flags, MessageId, StoreError, Verdict};
 
 use crate::config::is_loopback;
 use crate::fetch::{self, Item, Unsendable};
@@ -53,9 +53,23 @@ enum Expiry {
     Bye(&'static str),
 }
 
+mod folders;
+mod transfer;
+
 /// The capabilities this server carries out. It adds the rest itself: `IDLE`, `ENABLE`, `STARTTLS`,
-/// `LOGINDISABLED`.
-const CAPABILITIES: [&str; 5] = ["AUTH=PLAIN", "SASL-IR", "UNSELECT", "UIDPLUS", "NAMESPACE"];
+/// `LOGINDISABLED`. `UIDPLUS` is `UID EXPUNGE`, `APPENDUID` and `COPYUID` (RFC 4315); `MOVE` is RFC 6851, which
+/// RFC 9051 section 6.4.8 has.
+const CAPABILITIES: [&str; 6] = [
+    "AUTH=PLAIN",
+    "SASL-IR",
+    "UNSELECT",
+    "UIDPLUS",
+    "NAMESPACE",
+    "MOVE",
+];
+
+/// The most octets of a literal that need no continuation, which `LITERAL-` promises (RFC 7888 section 4).
+const NON_SYNC_LITERAL: usize = 4096;
 
 // Each flag is a state of the protocol of its own, which a client moves independently.
 #[allow(clippy::struct_excessive_bools)]
@@ -101,8 +115,22 @@ pub(crate) fn serve(
     stream.set_read_timeout(Some(TICK))?;
     stream.set_nodelay(true)?;
     let settings = &shared.settings;
+    // `APPEND` is the one command with a literal of any size: no literal is longer than it may be, and a command is
+    // at most the line and two literals. `LITERAL-` is announced only when 4096 octets are within the bound.
+    let bound = settings.append_bound();
+    let defaults = Limits::default();
+    let limits = Limits {
+        literal: bound,
+        total: bound.saturating_mul(2).max(defaults.line),
+        non_sync_literal: NON_SYNC_LITERAL.min(bound),
+        ..defaults
+    };
+    let mut capabilities: Vec<String> = CAPABILITIES.map(String::from).into();
+    if bound >= NON_SYNC_LITERAL {
+        capabilities.push("LITERAL-".into());
+    }
     let config = ServerConfig {
-        capabilities: CAPABILITIES.map(String::from).into(),
+        capabilities,
         starttls: !implicit_tls,
         allow_cleartext_auth: settings.allow_cleartext_auth && is_loopback(peer.ip()),
         ..ServerConfig::default()
@@ -124,7 +152,7 @@ pub(crate) fn serve(
         peer,
         stream,
         tls,
-        server: Server::new(transport, config, Limits::default()).map_err(io::Error::other)?,
+        server: Server::new(transport, config, limits).map_err(io::Error::other)?,
         account: None,
         selected: None,
         rev2: false,
@@ -194,36 +222,6 @@ fn code(name: &str) -> Code {
     }
 }
 
-/// `*` matches anything, `%` anything but the hierarchy delimiter (RFC 9051 section 6.3.9).
-fn wildcard(pattern: &[u8], name: &[u8]) -> bool {
-    let mut reach = vec![false; name.len() + 1];
-    reach[0] = true;
-    for &c in pattern {
-        let mut next = vec![false; name.len() + 1];
-        for from in (0..=name.len()).filter(|&j| reach[j]) {
-            match c {
-                b'*' => next[from..].fill(true),
-                b'%' => {
-                    let mut to = from;
-                    loop {
-                        next[to] = true;
-                        if to == name.len() || name[to] == b'/' {
-                            break;
-                        }
-                        to += 1;
-                    }
-                }
-                _ if name.get(from).is_some_and(|n| n.eq_ignore_ascii_case(&c)) => {
-                    next[from + 1] = true;
-                }
-                _ => {}
-            }
-        }
-        reach = next;
-    }
-    reach[name.len()]
-}
-
 /// A message read whole, or `None` when it is gone or too long.
 fn read_message(shared: &Shared, account: &Account, entry: &Entry) -> Option<Vec<u8>> {
     if entry.size > shared.settings.max_message {
@@ -265,7 +263,9 @@ impl Connection<'_> {
             }
             if self.idling && self.polled.elapsed() >= self.shared.settings.poll_interval {
                 self.polled = Instant::now();
-                self.sync()?;
+                if self.sync()? == Next::Close {
+                    return self.close();
+                }
                 continue;
             }
             let n = match self.stream.read(&mut buffer) {
@@ -443,10 +443,22 @@ impl Connection<'_> {
         self.done(Status::No, Some(code(name)), text)
     }
 
-    /// The answer to a store that did not do what was asked.
+    /// The answer to a store that did not do what was asked. What a client can act on has a code of its own; what it
+    /// cannot is logged, and the client is told no more than that.
     fn failed(&mut self, error: StoreError) -> io::Result<Next> {
         match error {
             StoreError::Locked => self.no("INUSE", "the mailbox is in use"),
+            StoreError::NoSuchFolder => self.no("NONEXISTENT", "no such mailbox"),
+            StoreError::FolderExists => self.no("ALREADYEXISTS", "the mailbox exists"),
+            StoreError::TooManyFolders => {
+                self.no("LIMIT", "the account has as many mailboxes as it may")
+            }
+            StoreError::TooManyMessages => self.no("OVERQUOTA", "the mailbox is full"),
+            StoreError::TooLarge => self.no("LIMIT", "the message is too large"),
+            StoreError::InvalidMessage => self.no("CANNOT", "the message cannot be kept"),
+            StoreError::InvalidFolder | StoreError::NotSupported => {
+                self.no("CANNOT", "this server cannot do that")
+            }
             StoreError::CorruptState => {
                 log::limited(
                     log::Kind::Store,
@@ -516,25 +528,14 @@ impl Connection<'_> {
             "LOGIN" => self.login(args),
             "AUTHENTICATE" => self.authenticate(args),
             "ENABLE" => self.enable(args),
-            "NAMESPACE" => {
-                let personal = Namespace {
-                    prefix: Vec::new(),
-                    delimiter: Some(b'/'),
-                    extensions: Vec::new(),
-                };
-                self.say(&Data::Namespace(Namespaces {
-                    personal: vec![personal],
-                    ..Namespaces::default()
-                }))?;
-                self.ok("NAMESPACE completed")
-            }
+            "NAMESPACE" => self.namespace(),
             "SELECT" => self.select(args, false),
             "EXAMINE" => self.select(args, true),
             "CLOSE" => self.close_mailbox(true),
             "UNSELECT" => self.close_mailbox(false),
             "NOOP" | "CHECK" => {
-                if self.selected.is_some() {
-                    self.sync()?;
+                if self.selected.is_some() && self.sync()? == Next::Close {
+                    return Ok(Next::Close);
                 }
                 self.ok("completed")
             }
@@ -547,17 +548,12 @@ impl Connection<'_> {
             "STORE" => self.store(args, false),
             "SEARCH" => self.search(&c.tag, args, false),
             "UID" => self.uid(&c.tag, args),
-            "CREATE" => match self.mailbox_name(args.first()) {
-                Some(name) if name.eq_ignore_ascii_case("INBOX") => {
-                    self.no("ALREADYEXISTS", "the mailbox exists")
-                }
-                Some(_) => self.no("CANNOT", "this server has the one mailbox, INBOX"),
-                None => self.bad("mailbox name expected"),
-            },
-            "DELETE" | "RENAME" | "COPY" | "MOVE" => {
-                self.no("CANNOT", "this server has the one mailbox, INBOX")
-            }
-            "APPEND" => self.no("CANNOT", "mail arrives by SMTP; nothing can be appended"),
+            "CREATE" => self.create(args),
+            "DELETE" => self.delete(args),
+            "RENAME" => self.rename(args),
+            "APPEND" => self.append(args),
+            "COPY" => self.transfer(args, false, false),
+            "MOVE" => self.transfer(args, false, true),
             _ => self.bad("unknown command"),
         }
     }
@@ -730,9 +726,8 @@ impl Connection<'_> {
 
     // ---- mailboxes ----------------------------------------------------------------------------------------------
 
-    /// A mailbox name as text: modified UTF-7 until the client has enabled `IMAP4rev2`, UTF-8 after.
-    fn mailbox_name(&self, value: Option<&Value>) -> Option<String> {
-        let wire = value?.as_astring()?;
+    /// Mailbox name octets as text: modified UTF-7 until the client has enabled `IMAP4rev2`, UTF-8 after.
+    fn name_text(&self, wire: &[u8]) -> Option<String> {
         if self.rev2 {
             String::from_utf8(wire.to_vec()).ok()
         } else {
@@ -740,22 +735,34 @@ impl Connection<'_> {
         }
     }
 
+    /// A mailbox name as text.
+    fn mailbox_name(&self, value: Option<&Value>) -> Option<String> {
+        self.name_text(value?.as_astring()?)
+    }
+
+    /// A name as it is written to this client: modified UTF-7 until it has enabled `IMAP4rev2`, UTF-8 after.
+    fn wire_name(&self, name: &str) -> Option<Vec<u8>> {
+        if self.rev2 {
+            Some(name.as_bytes().to_vec())
+        } else {
+            encode_mailbox_name(name).ok().map(String::into_bytes)
+        }
+    }
+
     fn select(&mut self, args: &[Value], read_only: bool) -> io::Result<Next> {
         // A failed `SELECT` leaves no mailbox selected (RFC 9051 section 6.3.2).
         self.selected = None;
-        let name = match args {
-            [one] => self.mailbox_name(Some(one)),
-            _ => None,
-        };
-        let Some(name) = name else {
+        let [one] = args else {
             return self.bad("one mailbox name expected");
         };
-        if !name.eq_ignore_ascii_case("INBOX") {
-            return self.no("NONEXISTENT", "no such mailbox");
-        }
+        let folder = match self.named(Some(one), "NONEXISTENT", "no such mailbox")? {
+            Ok(folder) => folder,
+            Err(next) => return Ok(next),
+        };
         let account = self.who()?;
-        let listing = match self.shared.store.list(&account, &Folder::inbox()) {
+        let listing = match self.shared.store.list(&account, &folder) {
             Ok(listing) => listing,
+            Err(StoreError::NoSuchFolder) => return self.no("NONEXISTENT", "no such mailbox"),
             Err(e) => return self.failed(e),
         };
         let entries: Vec<Entry> = listing.messages.iter().map(Entry::from).collect();
@@ -801,14 +808,13 @@ impl Connection<'_> {
             ))?;
         }
         if self.rev2 {
-            self.say(&Data::List(MailboxList {
-                attributes: vec!["\\HasNoChildren".into()],
-                delimiter: Some(b'/'),
-                name: b"INBOX".to_vec(),
-                extended: None,
-            }))?;
+            if let Some(entry) = self.list_entry(&folder) {
+                self.say(&Data::List(entry))?;
+            }
         }
         self.selected = Some(Selected {
+            folder,
+            uid_validity: listing.uid_validity,
             read_only,
             uid_next: listing.uid_next,
             entries,
@@ -824,9 +830,11 @@ impl Connection<'_> {
     fn close_mailbox(&mut self, expunge: bool) -> io::Result<Next> {
         let read_only = self.selected.as_ref().is_none_or(|s| s.read_only);
         if expunge && !read_only {
-            // `CLOSE` removes without telling (RFC 9051 section 6.4.2). A failure leaves the mailbox selected.
-            if self.refresh().is_err() {
-                return self.no("UNAVAILABLE", "cannot read the mailbox now");
+            // `CLOSE` removes without telling (RFC 9051 section 6.4.1). A failure leaves the mailbox selected.
+            match self.refresh() {
+                Ok(_) => {}
+                Err(StoreError::NoSuchFolder) => return Ok(self.gone()),
+                Err(_) => return self.no("UNAVAILABLE", "cannot read the mailbox now"),
             }
             if let Some(next) = self.remove_deleted(None, true)? {
                 return Ok(next);
@@ -836,10 +844,15 @@ impl Connection<'_> {
         self.ok("completed")
     }
 
-    /// Look at the store again and say what is different.
+    /// Look at the store again and say what is different. A folder that is gone, or is a new one under the old name
+    /// (its UIDVALIDITY differs), is [`StoreError::NoSuchFolder`]: what this session holds of it means nothing.
     fn refresh(&mut self) -> Result<Changes, StoreError> {
         let account = self.account.clone().ok_or(StoreError::NoSuchFolder)?;
-        let listing = self.shared.store.list(&account, &Folder::inbox())?;
+        let selected = self.selected.as_ref().ok_or(StoreError::NoSuchFolder)?;
+        let listing = self.shared.store.list(&account, &selected.folder)?;
+        if listing.uid_validity != selected.uid_validity {
+            return Err(StoreError::NoSuchFolder);
+        }
         let selected = self.selected.as_mut().ok_or(StoreError::NoSuchFolder)?;
         let new: Vec<Entry> = listing.messages.iter().map(Entry::from).collect();
         let (kept, changes) = reconcile(&selected.entries, new);
@@ -874,18 +887,31 @@ impl Connection<'_> {
     }
 
     /// Tell the client of messages that came or went, and flags others changed. A store that fails is not a reason
-    /// to end a session: the client hears nothing and the next look tries again.
-    fn sync(&mut self) -> io::Result<()> {
+    /// to end a session: the client hears nothing and the next look tries again. A mailbox that is gone ends it.
+    fn sync(&mut self) -> io::Result<Next> {
         match self.refresh() {
-            Ok(changes) => self.announce(changes),
+            Ok(changes) => {
+                self.announce(changes)?;
+                Ok(Next::Continue)
+            }
+            Err(StoreError::NoSuchFolder) => Ok(self.gone()),
             Err(e) => {
                 log::limited(
                     log::Kind::Sync,
                     format_args!("cannot look at the mailbox: {e}"),
                 );
-                Ok(())
+                Ok(Next::Continue)
             }
         }
+    }
+
+    /// The selected mailbox was deleted or renamed by another session, or made again under its name. Nothing the
+    /// session holds is true any more, and a client cannot be told so by anything but a `BYE`.
+    fn gone(&mut self) -> Next {
+        let _ = self
+            .server
+            .bye("the selected mailbox was deleted or renamed");
+        Next::Close
     }
 
     fn expunge(&mut self, only: Option<&Set>, silent: bool) -> io::Result<Next> {
@@ -895,6 +921,7 @@ impl Connection<'_> {
         match self.refresh() {
             Ok(changes) if !silent => self.announce(changes)?,
             Ok(_) => {}
+            Err(StoreError::NoSuchFolder) => return Ok(self.gone()),
             Err(e) => return self.failed(e),
         }
         match self.remove_deleted(only, silent)? {
@@ -903,189 +930,72 @@ impl Connection<'_> {
         }
     }
 
-    /// Remove the messages marked `\Deleted` through the maildrop lock, which is held for this alone. Returns the
-    /// answer when it failed.
+    /// Remove the messages that are `\Deleted`, with one call of [`MailStore::expunge`], which reads the flags again
+    /// under the account's lock and removes only what is still `\Deleted` then: another session of the account may
+    /// have cleared the flag since this one last looked, and a message the user has just kept is not removed.
+    /// Only the messages the client has been told of are named (and, for `UID EXPUNGE`, those among them in the
+    /// set), so one that arrived after the last look is not removed unseen. Returns the answer when it failed.
     ///
-    /// The lock is taken first, and the flags are read again under it: another session of the account may have
-    /// cleared `\Deleted` since this one last looked, and a message the user has just kept is not removed. (A
-    /// session may still change flags between that look and the removal, as the lock does not stop that: the window
-    /// is that of one listing and one removal, not of a command.) All the messages go in one call of the maildrop.
+    /// A stop is looked for before the call, which is not to be interrupted: it removes all or reports a failure.
     fn remove_deleted(&mut self, only: Option<&Set>, silent: bool) -> io::Result<Option<Next>> {
         let shared = self.shared;
         let account = self.who()?;
-        let mut lock = match shared.store.lock_maildrop(&account) {
-            Ok(lock) => lock,
-            Err(e) => return self.failed(e).map(Some),
-        };
-        let fresh: HashMap<MessageId, Flags> = match shared.store.list(&account, &Folder::inbox()) {
-            Ok(listing) => listing.messages.iter().map(|m| (m.id, m.flags)).collect(),
-            Err(e) => {
-                drop(lock);
-                return self.failed(e).map(Some);
-            }
-        };
-        let Some(entries) = self
-            .selected
-            .as_ref()
-            .map(|s| (s.star_uid(), s.entries.clone()))
-        else {
+        let Some(selected) = self.selected.as_ref() else {
             return Ok(Some(self.no("CANNOT", "no mailbox is selected")?));
         };
-        let (star, entries) = entries;
-        let (mut removed, mut ids) = (Vec::new(), Vec::new());
-        for (index, entry) in entries.iter().enumerate() {
-            if let Some(next) = self.interrupted() {
-                // Nothing has been removed: the one call comes after the last check.
-                return Ok(Some(next));
-            }
-            let chosen = only.is_none_or(|set| set.contains(entry.uid, star));
-            let deleted = fresh
-                .get(&entry.id)
-                .is_some_and(|flags| flags.contains(Flags::DELETED));
-            if chosen && deleted {
-                removed.push(index);
-                ids.push(entry.id);
-            }
-        }
-        let mut failure = None;
-        if !ids.is_empty() {
-            if let Err(e) = lock.remove_many(&ids) {
-                // Some may be gone and some not, and which is for the store to say.
-                let left: HashSet<MessageId> = match shared.store.list(&account, &Folder::inbox()) {
-                    Ok(listing) => listing.messages.iter().map(|m| m.id).collect(),
-                    Err(_) => ids.iter().copied().collect(),
-                };
-                removed.retain(|&i| !left.contains(&entries[i].id));
-                if removed.len() < ids.len() {
-                    failure = Some(e);
-                }
-            }
-        }
-        drop(lock);
-        let Some(selected) = self.selected.as_mut() else {
-            return Ok(Some(self.no("CANNOT", "no mailbox is selected")?));
-        };
-        // Each number is as it stands once the ones before it have gone.
-        let numbers: Vec<u32> = removed
+        let (folder, star) = (selected.folder.clone(), selected.star_uid());
+        let candidates: Vec<MessageId> = selected
+            .entries
             .iter()
-            .enumerate()
-            .map(|(k, &i)| u32::try_from(i + 1 - k).unwrap_or(u32::MAX))
+            .filter(|e| {
+                e.flags.contains(Flags::DELETED) && only.is_none_or(|set| set.contains(e.uid, star))
+            })
+            .map(|e| e.id)
             .collect();
-        let mut gone = vec![false; selected.entries.len()];
-        for &index in &removed {
-            gone[index] = true;
+        if candidates.is_empty() {
+            return Ok(None);
         }
-        let mut at = 0;
-        selected.entries.retain(|_| {
+        if let Some(next) = self.interrupted() {
+            return Ok(Some(next));
+        }
+        let failure = match shared.store.expunge(&account, &folder, Some(&candidates)) {
+            Ok(ids) => {
+                self.drop_entries(&ids.into_iter().collect(), silent)?;
+                return Ok(None);
+            }
+            Err(e) => e,
+        };
+        // Some may be gone and some not, and which is for the store to say: look again.
+        match self.refresh() {
+            Ok(changes) if !silent => self.announce(changes)?,
+            Err(StoreError::NoSuchFolder) => return Ok(Some(self.gone())),
+            Ok(_) | Err(_) => {}
+        }
+        self.failed(failure).map(Some)
+    }
+
+    /// Forget the messages of `gone` in the selected mailbox, and say which numbers went (unless `silent`): each
+    /// number is as it stands once the ones before it have gone.
+    fn drop_entries(&mut self, gone: &HashSet<MessageId>, silent: bool) -> io::Result<()> {
+        let Some(selected) = self.selected.as_mut() else {
+            return Ok(());
+        };
+        let mut numbers = Vec::new();
+        let mut at = 0u32;
+        selected.entries.retain(|entry| {
             at += 1;
-            !gone[at - 1]
+            let removed = gone.contains(&entry.id);
+            if removed {
+                numbers.push(at - u32::try_from(numbers.len()).unwrap_or(u32::MAX));
+            }
+            !removed
         });
         if !silent {
             for number in numbers {
                 self.say(&Data::Expunge(number))?;
             }
         }
-        match failure {
-            Some(e) => self.failed(e).map(Some),
-            None => Ok(None),
-        }
-    }
-
-    fn list(&mut self, args: &[Value], subscribed: bool) -> io::Result<Next> {
-        let text = |i: usize| match args.get(i) {
-            Some(v) => v.as_astring().map(<[u8]>::to_vec),
-            None => None,
-        };
-        let (Some(reference), Some(pattern), 2) = (text(0), text(1), args.len()) else {
-            return self.no("CANNOT", "only the plain form of LIST is offered");
-        };
-        let name = "INBOX";
-        let word = |entry| {
-            if subscribed {
-                Data::Lsub(entry)
-            } else {
-                Data::List(entry)
-            }
-        };
-        if pattern.is_empty() {
-            // The hierarchy delimiter of the reference (RFC 9051 section 6.3.9).
-            let root = MailboxList {
-                attributes: vec!["\\Noselect".into()],
-                delimiter: Some(b'/'),
-                name: Vec::new(),
-                extended: None,
-            };
-            self.say(&word(root))?;
-        } else {
-            let full = [reference, pattern].concat();
-            if wildcard(&full, name.as_bytes()) {
-                let entry = MailboxList {
-                    attributes: vec!["\\HasNoChildren".into()],
-                    delimiter: Some(b'/'),
-                    name: name.as_bytes().to_vec(),
-                    extended: None,
-                };
-                self.say(&word(entry))?;
-            }
-        }
-        self.ok("completed")
-    }
-
-    fn subscribe(&mut self, args: &[Value], subscribe: bool) -> io::Result<Next> {
-        match self.mailbox_name(args.first()) {
-            Some(name) if name.eq_ignore_ascii_case("INBOX") && subscribe => self.ok("completed"),
-            Some(name) if name.eq_ignore_ascii_case("INBOX") => {
-                self.no("CANNOT", "INBOX stays subscribed")
-            }
-            Some(_) => self.no("NONEXISTENT", "no such mailbox"),
-            None => self.bad("mailbox name expected"),
-        }
-    }
-
-    fn status(&mut self, args: &[Value]) -> io::Result<Next> {
-        let (name, Some(Value::List(items))) = (self.mailbox_name(args.first()), args.get(1))
-        else {
-            return self.bad("mailbox name and items expected");
-        };
-        if args.len() != 2 {
-            return self.bad("mailbox name and items expected");
-        }
-        let Some(name) = name else {
-            return self.bad("mailbox name expected");
-        };
-        if !name.eq_ignore_ascii_case("INBOX") {
-            return self.no("NONEXISTENT", "no such mailbox");
-        }
-        let account = self.who()?;
-        let listing = match self.shared.store.list(&account, &Folder::inbox()) {
-            Ok(listing) => listing,
-            Err(e) => return self.failed(e),
-        };
-        let count = |keep: &dyn Fn(Flags) -> bool| {
-            u32::try_from(listing.messages.iter().filter(|m| keep(m.flags)).count())
-                .unwrap_or(u32::MAX)
-        };
-        let mut status = MailboxStatus {
-            name: b"INBOX".to_vec(),
-            ..MailboxStatus::default()
-        };
-        for item in items {
-            let Some(word) = item.as_astring().map(<[u8]>::to_ascii_uppercase) else {
-                return self.bad("unknown status item");
-            };
-            match word.as_slice() {
-                b"MESSAGES" => status.messages = Some(count(&|_| true)),
-                b"RECENT" => status.recent = Some(0),
-                b"UIDNEXT" => status.uid_next = Some(listing.uid_next),
-                b"UIDVALIDITY" => status.uid_validity = Some(listing.uid_validity),
-                b"UNSEEN" => status.unseen = Some(count(&|f| !f.contains(Flags::SEEN))),
-                b"DELETED" => status.deleted = Some(count(&|f| f.contains(Flags::DELETED))),
-                b"SIZE" => status.size = Some(listing.messages.iter().map(|m| m.size).sum()),
-                _ => return self.bad("unknown status item"),
-            }
-        }
-        self.say(&Data::MailboxStatus(status))?;
-        self.ok("completed")
+        Ok(())
     }
 
     // ---- messages -----------------------------------------------------------------------------------------------
@@ -1102,6 +1012,8 @@ impl Connection<'_> {
             b"FETCH" => self.fetch(rest, true),
             b"STORE" => self.store(rest, true),
             b"SEARCH" => self.search(tag, rest, true),
+            b"COPY" => self.transfer(rest, true, false),
+            b"MOVE" => self.transfer(rest, true, true),
             b"EXPUNGE" => match rest {
                 [set] => match set.as_astring().and_then(Set::parse) {
                     Some(set) => self.expunge(Some(&set), false),
@@ -1109,7 +1021,7 @@ impl Connection<'_> {
                 },
                 _ => self.bad("a UID set expected"),
             },
-            _ => self.no("CANNOT", "this server has the one mailbox, INBOX"),
+            _ => self.bad("unknown UID command"),
         }
     }
 
@@ -1556,26 +1468,6 @@ mod tests {
         let text = format!("{who:?} {who:#?}");
         assert!(!text.contains("hunter2") && !text.contains("other-secret"));
         assert!(text.contains("redacted"));
-    }
-
-    #[test]
-    fn list_patterns_match_inbox() {
-        for (pattern, matches) in [
-            ("*", true),
-            ("%", true),
-            ("INBOX", true),
-            ("inbox", true),
-            ("IN%", true),
-            ("I*X", true),
-            ("INBOX/*", false),
-            ("INBOX%", true),
-            ("Sent", false),
-            ("", false),
-            ("%/%", false),
-            ("INBO", false),
-        ] {
-            assert_eq!(wildcard(pattern.as_bytes(), b"INBOX"), matches, "{pattern}");
-        }
     }
 
     /// A connected pair, the first end being the server's. The second end is returned to be kept open and unread.

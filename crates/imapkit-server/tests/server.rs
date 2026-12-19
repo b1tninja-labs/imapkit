@@ -4,395 +4,22 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use imapkit::{Client, Data, Event, Limits, MessageData, Status, Tag, Transport};
-use imapkit_server::{Host, Settings, StartError, StopHandle};
+use imapkit_server::{Host, Settings, StartError};
 use mxkit_core::base64;
 use mxkit_host::{
-    Account, DirMailStore, Flags, Folder, Identity, Listing, MailStore, Maildrop, Mechanisms,
-    MessageId, ScramCredentials, ScramHash, StoreError, UsersFile, Verdict,
+    Account, DirMailStore, Flags, Folder, Identity, MailStore, Mechanisms, UsersFile, Verdict,
 };
-use tlskit::auth::{Authenticator, ServerAuth, Verdict as TrustVerdict};
-use tlskit::tls::{Client as TlsClient, ConfigBuilder};
-use tlskit_io::DriveError;
-use tlskit_io::clock::MonotonicClock;
-use tlskit_io::random;
-use tlskit_io::tcp::TcpDriver;
-
-const PASSWORD: &str = "test-only-password";
-const ALICE: &str = "alice@example.org";
-
-static NUMBER: AtomicU64 = AtomicU64::new(0);
-
-fn data(name: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/data")
-        .join(name)
-}
-
-/// A delivery store, a state directory and a users file of two accounts.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new() -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let base = std::env::temp_dir().join(format!(
-            "imapkit-server-{}-{}-{nanos}",
-            std::process::id(),
-            NUMBER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(base.join("mail")).unwrap();
-        let line = |account: &str| {
-            let c = ScramCredentials::derive(ScramHash::Sha256, PASSWORD, &[5; 16], 4096).unwrap();
-            format!(
-                "{account} SCRAM-SHA-256 4096 {} {} {}\n",
-                base64::encode(c.salt()),
-                base64::encode(c.stored_key()),
-                base64::encode(c.server_key())
-            )
-        };
-        fs::write(base.join("users"), line(ALICE) + &line("bob@example.org")).unwrap();
-        Self(base)
-    }
-
-    fn settings(&self, extra: &str) -> Settings {
-        let base = self.0.display();
-        Settings::parse(&format!(
-            "listen-tls 127.0.0.1:0\nlisten 127.0.0.1:0\ntls-certificate {}\ntls-key {}\n\
-             users {base}/users\nstore {base}/mail\nstate {base}/state\npoll-interval 1\n{extra}",
-            data("leaf.pem").display(),
-            data("leaf.key").display(),
-        ))
-        .unwrap()
-    }
-
-    fn mailbox(&self) -> PathBuf {
-        self.0
-            .join("mail")
-            .join("example.org")
-            .join("alice")
-            .join("new")
-    }
-
-    /// A message as the writer of the store names it.
-    fn deliver(&self, seconds: u64, content: &[u8]) -> PathBuf {
-        fs::create_dir_all(self.mailbox()).unwrap();
-        let path = self.mailbox().join(format!("{seconds:012}.000000000.7.0"));
-        fs::write(&path, content).unwrap();
-        path
-    }
-
-    fn users(&self) -> Arc<UsersFile> {
-        Arc::new(UsersFile::open(self.0.join("users")).unwrap())
-    }
-
-    fn store(&self) -> DirMailStore {
-        DirMailStore::open(self.0.join("mail"), self.0.join("state")).unwrap()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-fn mail(subject: &str, body: &str) -> Vec<u8> {
-    format!(
-        "Date: Mon, 7 Feb 1994 21:52:25 -0800\r\nFrom: Ann <ann@sender.test>\r\nTo: alice@example.org\r\n\
-         Subject: {subject}\r\nMessage-ID: <{subject}@sender.test>\r\n\r\n{body}\r\n"
-    )
-    .into_bytes()
-}
-
-/// A running server, stopped when dropped.
-struct Running {
-    tls: SocketAddr,
-    starttls: SocketAddr,
-    stop: StopHandle,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Running {
-    fn start(scratch: &Scratch, extra: &str) -> Self {
-        Self::with(
-            scratch.settings(extra),
-            scratch.users(),
-            Arc::new(scratch.store()),
-        )
-    }
-
-    fn with(settings: Settings, identity: Arc<dyn Identity>, store: Arc<dyn MailStore>) -> Self {
-        let host = Host::bind(settings, identity, store).unwrap();
-        let addresses = host.local_addrs().unwrap();
-        assert!(addresses[0].1 && !addresses[1].1);
-        let stop = host.stop_handle();
-        Self {
-            tls: addresses[0].0,
-            starttls: addresses[1].0,
-            stop,
-            thread: Some(thread::spawn(move || host.run())),
-        }
-    }
-
-    fn halt(&mut self) {
-        self.stop.stop();
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
-        }
-    }
-
-    fn implicit(&self) -> Peer {
-        Peer::tls(self.tls)
-    }
-
-    fn clear(&self) -> Peer {
-        Peer::clear(self.starttls)
-    }
-
-    /// A signed-in session with INBOX selected.
-    fn selected(&self) -> Peer {
-        let mut peer = self.implicit();
-        peer.greeting();
-        peer.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
-        peer.ok("SELECT INBOX");
-        peer
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        self.halt();
-    }
-}
-
-/// Trust is not what these tests try.
-struct Accept;
-
-impl Authenticator for Accept {
-    fn authenticate_server(&mut self, _: &ServerAuth<'_>) -> TrustVerdict {
-        TrustVerdict::Accept
-    }
-}
-
-enum Wire {
-    Clear(TcpStream),
-    Tls(Box<TcpDriver<TlsClient<Accept>>>),
-    Gone,
-}
-
-struct Peer {
-    wire: Wire,
-    buffer: Vec<u8>,
-    count: u32,
-}
-
-fn handshake(stream: TcpStream) -> Wire {
-    let config = ConfigBuilder {
-        server_name: Some("pop.example.test".into()),
-        ..ConfigBuilder::default()
-    }
-    .build()
-    .unwrap();
-    let engine = TlsClient::new(config, random::boxed(), Accept).unwrap();
-    let mut driver = TcpDriver::new(engine, stream, MonotonicClock::new()).unwrap();
-    driver.handshake(Duration::from_secs(30)).unwrap();
-    Wire::Tls(Box::new(driver))
-}
-
-impl Peer {
-    fn clear(address: SocketAddr) -> Self {
-        let stream = TcpStream::connect(address).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_millis(100)))
-            .unwrap();
-        Self {
-            wire: Wire::Clear(stream),
-            buffer: Vec::new(),
-            count: 0,
-        }
-    }
-
-    fn tls(address: SocketAddr) -> Self {
-        let stream = TcpStream::connect(address).unwrap();
-        Self {
-            wire: handshake(stream),
-            buffer: Vec::new(),
-            count: 0,
-        }
-    }
-
-    /// Begin TLS on a clear connection, after the server accepted `STARTTLS`.
-    fn upgrade(&mut self) {
-        let Wire::Clear(stream) = std::mem::replace(&mut self.wire, Wire::Gone) else {
-            panic!("not in clear text");
-        };
-        stream.set_read_timeout(None).unwrap();
-        self.wire = handshake(stream);
-    }
-
-    /// Write octets to a server that may close before they are all sent; a refusal is not an error here.
-    fn write_into_a_closing_server(&mut self, bytes: &[u8]) {
-        match &mut self.wire {
-            Wire::Clear(stream) => drop(std::io::Write::write_all(stream, bytes)),
-            Wire::Tls(driver) => drop(driver.send(bytes)),
-            Wire::Gone => {}
-        }
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        match &mut self.wire {
-            Wire::Clear(stream) => std::io::Write::write_all(stream, bytes).unwrap(),
-            Wire::Tls(driver) => driver.send(bytes).unwrap(),
-            Wire::Gone => panic!("gone"),
-        }
-    }
-
-    /// More octets, or `false` at the end of the connection or after `wait`.
-    fn fill(&mut self, wait: Duration) -> bool {
-        match &mut self.wire {
-            Wire::Clear(stream) => {
-                let deadline = Instant::now() + wait;
-                let mut chunk = [0u8; 8192];
-                loop {
-                    match stream.read(&mut chunk) {
-                        Ok(0) => return false,
-                        Ok(n) => {
-                            self.buffer.extend_from_slice(&chunk[..n]);
-                            return true;
-                        }
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) =>
-                        {
-                            if Instant::now() >= deadline {
-                                return false;
-                            }
-                        }
-                        Err(_) => return false,
-                    }
-                }
-            }
-            Wire::Tls(driver) => match driver.recv(wait) {
-                Ok(Some(bytes)) => {
-                    self.buffer.extend_from_slice(&bytes);
-                    true
-                }
-                Ok(None) | Err(_) => false,
-            },
-            Wire::Gone => false,
-        }
-    }
-
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.buffer).into_owned()
-    }
-
-    /// Everything up to and including the line that begins with `tag` and a space.
-    fn until(&mut self, tag: &str) -> String {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let text = self.text();
-            let marker = format!("{tag} ");
-            let at = if text.starts_with(&marker) {
-                Some(0)
-            } else {
-                text.find(&format!("\r\n{marker}")).map(|i| i + 2)
-            };
-            if let Some(at) = at {
-                if let Some(end) = text[at..].find("\r\n") {
-                    let upto = at + end + 2;
-                    self.buffer.drain(..upto);
-                    return text[..upto].to_owned();
-                }
-            }
-            assert!(Instant::now() < deadline, "no {tag} answer in {text:?}");
-            self.fill(Duration::from_millis(500));
-        }
-    }
-
-    /// The next line, or `None` when none comes within `wait`.
-    fn line(&mut self, wait: Duration) -> Option<String> {
-        let deadline = Instant::now() + wait;
-        loop {
-            let text = self.text();
-            if let Some(end) = text.find("\r\n") {
-                self.buffer.drain(..end + 2);
-                return Some(text[..end].to_owned());
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            self.fill(Duration::from_millis(200));
-        }
-    }
-
-    fn greeting(&mut self) -> String {
-        self.line(Duration::from_secs(20)).expect("a greeting")
-    }
-
-    /// Send a command under a fresh tag and read to its completion.
-    fn run(&mut self, command: &str) -> String {
-        self.count += 1;
-        let tag = format!("t{}", self.count);
-        self.write(format!("{tag} {command}\r\n").as_bytes());
-        self.until(&tag)
-    }
-
-    fn ok(&mut self, command: &str) -> String {
-        let reply = self.run(command);
-        let last = reply.trim_end().rsplit("\r\n").next().unwrap().to_owned();
-        assert!(last.contains(" OK"), "{command}: {reply}");
-        reply
-    }
-
-    /// Whether the server has closed, within `wait`.
-    fn closed(&mut self, wait: Duration) -> bool {
-        let deadline = Instant::now() + wait;
-        loop {
-            if !self.fill(Duration::from_millis(200)) && self.at_end() {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-        }
-    }
-
-    fn at_end(&mut self) -> bool {
-        match &mut self.wire {
-            Wire::Clear(stream) => {
-                let mut one = [0u8; 1];
-                matches!(stream.peek(&mut one), Ok(0))
-            }
-            Wire::Tls(driver) => matches!(
-                driver.recv(Duration::from_millis(100)),
-                Ok(None) | Err(DriveError::Closed | DriveError::Truncated | DriveError::Io(_))
-            ),
-            Wire::Gone => true,
-        }
-    }
-
-    fn chunk(&mut self) -> Vec<u8> {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while self.buffer.is_empty() {
-            assert!(Instant::now() < deadline, "nothing arrived");
-            self.fill(Duration::from_millis(500));
-        }
-        std::mem::take(&mut self.buffer)
-    }
-}
+mod common;
+use common::{
+    ALICE, Counter, PASSWORD, Peer, Running, Scratch, Wire, alice, mail, wait_for_bye, watched,
+};
 
 // ---- the transcript tests -----------------------------------------------------------------------------------
 
@@ -679,61 +306,6 @@ fn uids_and_their_validity_last_across_restarts() {
     );
     // The removed message's UID is not given to the new one.
     assert!(after.contains("* 2 FETCH (UID 3 "), "{after}");
-}
-
-#[test]
-fn only_the_inbox_exists() {
-    let scratch = Scratch::new();
-    let server = Running::start(&scratch, "");
-    let mut peer = server.implicit();
-    peer.greeting();
-    peer.ok(&format!("LOGIN {ALICE} {PASSWORD}"));
-    assert!(peer.run("SELECT Sent").contains("NO [NONEXISTENT]"));
-    assert!(
-        peer.run("EXAMINE Archive/2020")
-            .contains("NO [NONEXISTENT]")
-    );
-    assert!(
-        peer.run("STATUS Sent (MESSAGES)")
-            .contains("NO [NONEXISTENT]")
-    );
-    assert!(peer.run("CREATE Sent").contains("NO [CANNOT]"));
-    assert!(peer.run("CREATE inbox").contains("NO [ALREADYEXISTS]"));
-    assert!(peer.run("DELETE INBOX").contains("NO [CANNOT]"));
-    assert!(peer.run("RENAME INBOX Old").contains("NO [CANNOT]"));
-    assert!(peer.run("SUBSCRIBE Sent").contains("NO [NONEXISTENT]"));
-    peer.ok("SUBSCRIBE INBOX");
-    let list = peer.ok("LIST \"\" \"*\"");
-    assert!(
-        list.contains("* LIST (\\HasNoChildren) \"/\" INBOX\r\n"),
-        "{list}"
-    );
-    assert_eq!(list.matches("* LIST").count(), 1);
-    assert!(
-        peer.ok("LIST \"\" \"\"")
-            .contains("* LIST (\\Noselect) \"/\" \"\"\r\n")
-    );
-    assert!(!peer.ok("LIST \"\" \"Sent\"").contains("* LIST"));
-    assert!(peer.ok("LIST \"\" \"inb%\"").contains("INBOX"));
-    assert!(
-        peer.ok("LSUB \"\" \"*\"")
-            .contains("* LSUB (\\HasNoChildren) \"/\" INBOX")
-    );
-    assert!(
-        peer.ok("NAMESPACE")
-            .contains("* NAMESPACE ((\"\" \"/\")) NIL NIL")
-    );
-    // A failed SELECT leaves nothing selected.
-    peer.ok("SELECT INBOX");
-    assert!(peer.run("SELECT Sent").contains("NO [NONEXISTENT]"));
-    assert!(peer.run("FETCH 1 FLAGS").contains("BAD"));
-    // Mail comes by SMTP: nothing is appended, copied or moved.
-    peer.ok("SELECT INBOX");
-    peer.write(b"a APPEND INBOX {7}\r\n");
-    assert_eq!(peer.line(Duration::from_secs(10)).unwrap(), "+ Ready");
-    peer.write(b"hello\r\n\r\n");
-    assert!(peer.until("a").contains("a NO [CANNOT]"));
-    assert!(peer.run("COPY 1 Sent").contains("NO [CANNOT]"));
 }
 
 #[test]
@@ -1676,169 +1248,6 @@ fn one_unsendable_message_does_not_end_the_range() {
     );
 }
 
-// ---- a store that watches ---------------------------------------------------------------------------------------
-
-type Hook = Arc<dyn Fn(&DirMailStore) + Send + Sync>;
-type Counter = Arc<dyn Fn(usize) + Send + Sync>;
-
-/// The delivery store, with what a test needs to see or do between two calls.
-struct Spy {
-    inner: DirMailStore,
-    /// Run before the maildrop lock is taken, which is where another session can act.
-    before_lock: Mutex<Option<Hook>>,
-    on_open: Mutex<Option<Counter>>,
-    on_update: Mutex<Option<Counter>>,
-    /// Run at each call of `update_flags_many`, with the number of the call.
-    on_batch: Mutex<Option<Counter>>,
-    opens: AtomicUsize,
-    updates: AtomicUsize,
-    /// Calls of `update_flags_many`, and the changes they carried.
-    batches: AtomicUsize,
-    batch_changes: AtomicUsize,
-    single_removes: Arc<AtomicUsize>,
-    batch_removes: Arc<AtomicUsize>,
-    batch_ids: Arc<AtomicUsize>,
-}
-
-impl Spy {
-    fn new(inner: DirMailStore) -> Arc<Self> {
-        Arc::new(Self {
-            inner,
-            before_lock: Mutex::new(None),
-            on_open: Mutex::new(None),
-            on_update: Mutex::new(None),
-            on_batch: Mutex::new(None),
-            opens: AtomicUsize::new(0),
-            updates: AtomicUsize::new(0),
-            batches: AtomicUsize::new(0),
-            batch_changes: AtomicUsize::new(0),
-            single_removes: Arc::default(),
-            batch_removes: Arc::default(),
-            batch_ids: Arc::default(),
-        })
-    }
-}
-
-struct SpyLock {
-    inner: Box<dyn Maildrop>,
-    single: Arc<AtomicUsize>,
-    batch: Arc<AtomicUsize>,
-    ids: Arc<AtomicUsize>,
-}
-
-impl Maildrop for SpyLock {
-    fn remove(&mut self, id: MessageId) -> Result<(), StoreError> {
-        self.single.fetch_add(1, Ordering::SeqCst);
-        self.inner.remove(id)
-    }
-
-    fn remove_many(&mut self, ids: &[MessageId]) -> Result<(), StoreError> {
-        self.batch.fetch_add(1, Ordering::SeqCst);
-        self.ids.fetch_add(ids.len(), Ordering::SeqCst);
-        self.inner.remove_many(ids)
-    }
-}
-
-impl MailStore for Spy {
-    fn folders(&self, account: &Account) -> Result<Vec<Folder>, StoreError> {
-        self.inner.folders(account)
-    }
-
-    fn create_folder(&self, account: &Account, folder: &Folder) -> Result<(), StoreError> {
-        self.inner.create_folder(account, folder)
-    }
-
-    fn remove_folder(&self, account: &Account, folder: &Folder) -> Result<(), StoreError> {
-        self.inner.remove_folder(account, folder)
-    }
-
-    fn list(&self, account: &Account, folder: &Folder) -> Result<Listing, StoreError> {
-        self.inner.list(account, folder)
-    }
-
-    fn open(
-        &self,
-        account: &Account,
-        id: MessageId,
-    ) -> Result<Box<dyn std::io::Read + Send>, StoreError> {
-        let nth = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
-        let hook = self.on_open.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook(nth);
-        }
-        self.inner.open(account, id)
-    }
-
-    fn update_flags(
-        &self,
-        account: &Account,
-        id: MessageId,
-        add: Flags,
-        remove: Flags,
-    ) -> Result<Flags, StoreError> {
-        let nth = self.updates.fetch_add(1, Ordering::SeqCst) + 1;
-        let hook = self.on_update.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook(nth);
-        }
-        self.inner.update_flags(account, id, add, remove)
-    }
-
-    fn update_flags_many(
-        &self,
-        account: &Account,
-        changes: &[(MessageId, Flags, Flags)],
-    ) -> Result<Vec<Result<Flags, StoreError>>, StoreError> {
-        let nth = self.batches.fetch_add(1, Ordering::SeqCst) + 1;
-        self.batch_changes
-            .fetch_add(changes.len(), Ordering::SeqCst);
-        let hook = self.on_batch.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook(nth);
-        }
-        // The inner store's own batch, so that what is tried is the one state read and save, not a loop here.
-        self.inner.update_flags_many(account, changes)
-    }
-
-    fn move_to(
-        &self,
-        account: &Account,
-        id: MessageId,
-        folder: &Folder,
-    ) -> Result<u32, StoreError> {
-        self.inner.move_to(account, id, folder)
-    }
-
-    fn remove(&self, account: &Account, id: MessageId) -> Result<(), StoreError> {
-        self.inner.remove(account, id)
-    }
-
-    fn lock_maildrop(&self, account: &Account) -> Result<Box<dyn Maildrop>, StoreError> {
-        let hook = self.before_lock.lock().unwrap().clone();
-        if let Some(hook) = hook {
-            hook(&self.inner);
-        }
-        Ok(Box::new(SpyLock {
-            inner: self.inner.lock_maildrop(account)?,
-            single: self.single_removes.clone(),
-            batch: self.batch_removes.clone(),
-            ids: self.batch_ids.clone(),
-        }))
-    }
-}
-
-/// A server over a [`Spy`], signed in with the inbox selected.
-fn watched(scratch: &Scratch, extra: &str) -> (Running, Arc<Spy>, Peer) {
-    let spy = Spy::new(scratch.store());
-    let running = Running::with(scratch.settings(extra), scratch.users(), spy.clone());
-    let peer = running.selected();
-    (running, spy, peer)
-}
-
-fn alice() -> Account {
-    Account::new("alice", "example.org").unwrap()
-}
-
 /// Another session of the account clears `\Deleted` on every message, after this one has read the flags and before it
 /// has the lock. The message the user kept must stay: this used to remove it.
 #[test]
@@ -1850,7 +1259,7 @@ fn expunge_close_and_uid_expunge_leave_a_message_that_is_no_longer_deleted() {
         }
         let (_server, spy, mut peer) = watched(&scratch, "");
         peer.ok("STORE 2 +FLAGS (\\Deleted)");
-        *spy.before_lock.lock().unwrap() = Some(Arc::new(|store: &DirMailStore| {
+        *spy.before_expunge.lock().unwrap() = Some(Arc::new(|store: &DirMailStore| {
             let listing = store.list(&alice(), &Folder::inbox()).unwrap();
             for m in &listing.messages {
                 store
@@ -1871,7 +1280,7 @@ fn expunge_close_and_uid_expunge_leave_a_message_that_is_no_longer_deleted() {
     }
 }
 
-/// All of the messages go in one call to the maildrop, not one call for each.
+/// All of the messages go in one call to the store, not one call for each.
 #[test]
 fn expunge_removes_all_in_one_call() {
     let scratch = Scratch::new();
@@ -1882,9 +1291,9 @@ fn expunge_removes_all_in_one_call() {
     peer.ok("STORE 1:10 +FLAGS (\\Deleted)");
     let reply = peer.ok("EXPUNGE");
     assert_eq!(reply.matches("* 1 EXPUNGE").count(), 10, "{reply}");
-    assert_eq!(spy.batch_removes.load(Ordering::SeqCst), 1);
-    assert_eq!(spy.batch_ids.load(Ordering::SeqCst), 10);
-    assert_eq!(spy.single_removes.load(Ordering::SeqCst), 0);
+    assert_eq!(spy.expunges.load(Ordering::SeqCst), 1);
+    assert_eq!(spy.expunge_ids.load(Ordering::SeqCst), 10);
+    assert_eq!(spy.removes.load(Ordering::SeqCst), 0);
     assert_eq!(scratch.mailbox().read_dir().unwrap().count(), 2);
     // Only the ones that a UID set names.
     peer.ok("STORE 1:2 +FLAGS (\\Deleted)");
@@ -1893,15 +1302,6 @@ fn expunge_removes_all_in_one_call() {
     assert_eq!(scratch.mailbox().read_dir().unwrap().count(), 1);
     peer.ok("UID EXPUNGE 11");
     assert_eq!(scratch.mailbox().read_dir().unwrap().count(), 0);
-}
-
-fn wait_for_bye(peer: &mut Peer) -> String {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !peer.text().contains("* BYE") {
-        assert!(Instant::now() < deadline, "no BYE in {:?}", peer.text());
-        peer.fill(Duration::from_millis(200));
-    }
-    peer.text()
 }
 
 /// A stop reaches a command that is under way, not only the next one: the loop over the messages looks at the flag.
@@ -1985,11 +1385,12 @@ fn a_stop_during_expunge_removes_nothing() {
     let (server, spy, mut peer) = watched(&scratch, "");
     peer.ok("STORE 1:5 +FLAGS (\\Deleted)");
     let stop = server.stop.clone();
-    *spy.before_lock.lock().unwrap() = Some(Arc::new(move |_| stop.stop()));
+    // The look at the store that `EXPUNGE` begins with is the last thing before it calls the store to remove.
+    *spy.on_list.lock().unwrap() = Some(Arc::new(move |_| stop.stop()));
     peer.write(b"x EXPUNGE\r\n");
     let text = wait_for_bye(&mut peer);
     assert!(text.contains("* BYE server shutting down"), "{text}");
-    assert_eq!(spy.batch_removes.load(Ordering::SeqCst), 0);
+    assert_eq!(spy.expunges.load(Ordering::SeqCst), 0);
     assert_eq!(scratch.mailbox().read_dir().unwrap().count(), 5);
 }
 
