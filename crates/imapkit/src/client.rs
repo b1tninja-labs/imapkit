@@ -523,7 +523,14 @@ impl Client {
                     Ok(self.mailbox_open().then_some(Event::LiteralData(data)))
                 }
                 // A reader of responses reports neither of the first two.
-                Ok(Some(FrameEvent::Continue | FrameEvent::Refused { .. }) | None) => break,
+                Ok(
+                    Some(
+                        FrameEvent::Continue
+                        | FrameEvent::Refused { .. }
+                        | FrameEvent::NulInLiteral { .. },
+                    )
+                    | None,
+                ) => break,
                 Err(e) => Err(e.into()),
             };
             match step {

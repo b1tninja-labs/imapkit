@@ -196,12 +196,13 @@ fn mailbox_names_are_checked() {
     assert!(peer.run("CREATE a b").contains(" BAD "));
     assert!(peer.run("RENAME a").contains(" BAD "));
     assert!(peer.run("DELETE").contains(" BAD "));
-    // A NUL in a literal ends the session, as it does in any command that is not `APPEND`'s.
+    // A NUL in a literal is a BAD command, in any command that is not `APPEND`'s too, and the session goes on.
     let mut nul = server.signed_in();
     nul.write(b"n1 CREATE {3}\r\n");
     assert!(nul.line(Duration::from_secs(10)).unwrap().starts_with('+'));
     nul.write(b"a\0b\r\n");
-    assert!(wait_for_bye(&mut nul).contains("* BYE"));
+    assert!(nul.until("n1").contains("n1 BAD NUL in a literal"));
+    nul.ok("NOOP");
     // Nothing of that was made.
     assert_eq!(names(&peer.ok("LIST \"\" \"*\"")), ["INBOX"]);
 

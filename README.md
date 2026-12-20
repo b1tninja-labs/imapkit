@@ -135,7 +135,11 @@ most 512 octets). Each connection also has a bucket of 4 million matcher steps t
 (a `LIST` costs 2000 more for the folder list): a command that overdraws it is answered late, and the next command is
 not read until then, so a client that pipelines `LIST` commands is slowed to that rate and cannot keep a core busy
 with a few kilobytes a second. Other commands are bounded by their own limits (sets of at most 4096 ranges, texts of at
-most 1024 octets) and by the idle clock, which restarts on any octet the client sends.
+most 1024 octets) and by the idle clock, which restarts on any octet the client sends. A literal has a clock of its
+own: it must arrive whole within 60 s (the idle time, if that is less) plus its length at 16 KiB a second, or the
+session ends with `BYE` (a client that sends one octet just under the idle time would otherwise hold the connection and
+the memory of the literal for ever). A NUL in a literal that is not a `literal8` is a `BAD` for that command, not the end
+of the session; `APPEND`'s own `BINARY` is not offered.
 
 Failed sign-ins slow, and refuse nothing: after `auth-failures-per-window` failures of one account from one address,
 that account's `LOGIN` and `AUTHENTICATE` attempts from there wait 1 s, 2 s, 4 s ... up to 15 s each (never more than

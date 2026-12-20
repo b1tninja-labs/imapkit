@@ -110,10 +110,18 @@ fn binary_literals_may_hold_nul_and_others_in_commands_may_not() {
     let events = run(responses(), b"* 1 FETCH (BINARY[1] ~{3}\r\na\0b)\r\n", 1).unwrap();
     assert_eq!(events.len(), 1);
     let commands = || Framer::commands(Limits::default());
-    assert_eq!(
-        run(commands(), b"A1 APPEND x {3+}\r\na\0b\r\n", 64),
-        Err(Error::Syntax("NUL in a literal"))
-    );
+    // The octets are counted, so a NUL ends the command and not the session: the next command is read as usual,
+    // however the input is split, and nothing of the content is in the event.
+    let input = b"A1 APPEND x {3+}\r\na\0b\r\nA2 NOOP\r\n";
+    for step in [1, 2, 7, input.len()] {
+        let events = run(commands(), input, step).unwrap();
+        assert!(
+            matches!(&events[0], FrameEvent::NulInLiteral { line } if line == b"A1 APPEND x "),
+            "{events:?}"
+        );
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(command_of(&events[1]).name, "NOOP");
+    }
     assert_eq!(
         run(commands(), b"A1 APPEND x ~{3+}\r\na\0b\r\n", 64).map(|e| e.len()),
         Ok(1)

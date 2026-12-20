@@ -16,6 +16,7 @@ use imapkit::{
 use mxkit_core::base64;
 use mxkit_host::{Account, Flags, MessageId, StoreError, Verdict};
 
+use crate::budget::LiteralClock;
 use crate::config::is_loopback;
 use crate::fetch::{self, Item, Unsendable};
 use crate::guard::Permit;
@@ -112,6 +113,8 @@ struct Connection<'a> {
     polled: Instant,
     /// What the connection may still ask of the matcher before its answers are made to wait.
     work: Work,
+    /// The time the literal that is being read has to arrive whole.
+    literal: Option<LiteralClock>,
 }
 
 /// One connection, from greeting to close.
@@ -181,6 +184,7 @@ pub(crate) fn serve(
         heard: now,
         polled: now,
         work: Work::new(now),
+        literal: None,
     }
     .run()
 }
@@ -273,7 +277,7 @@ impl Connection<'_> {
                     }
                     continue;
                 }
-                Ok(None) => {}
+                Ok(None) => self.watch_literal(),
                 // What the client did has been answered where it can be.
                 Err(_) => return self.close(),
             }
@@ -380,7 +384,25 @@ impl Connection<'_> {
         if self.heard.elapsed() > settings.idle_timeout {
             return Expiry::Bye("autologout; idle for too long");
         }
+        if self
+            .literal
+            .as_ref()
+            .is_some_and(|clock| clock.overdue(Instant::now()))
+        {
+            return Expiry::Bye("the literal is arriving too slowly");
+        }
         Expiry::No
+    }
+
+    /// Start or end the time of a literal, as the protocol engine says one is being read.
+    fn watch_literal(&mut self) {
+        let seen = self.server.literal_in_flight();
+        LiteralClock::follow(
+            &mut self.literal,
+            seen,
+            Instant::now(),
+            self.shared.settings.idle_timeout,
+        );
     }
 
     /// Write protocol octets, through TLS when the connection has it.

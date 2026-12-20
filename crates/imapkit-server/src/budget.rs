@@ -11,6 +11,7 @@
 //! more than the budget, never a multiple of it.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use imapkit::LiteralGate;
 
@@ -66,13 +67,104 @@ impl LiteralGate for LiteralBudget {
     }
 }
 
+/// The least rate at which a literal must arrive, in octets a second, for as long as its time lasts: about 128
+/// kilobits, a slow link and not a stalled one.
+pub(crate) const LITERAL_MIN_RATE: u64 = 16 * 1024;
+/// The time a literal has however short it is, or the idle time if that is less: it must be long enough for a
+/// client that is made to wait for the continuation request, and for a TLS link that has not warmed up.
+pub(crate) const LITERAL_FLOOR: Duration = Duration::from_secs(60);
+
+/// The time in which one literal must arrive whole. The idle time is not that: it begins again with every octet, so
+/// a client that sends one octet just under it holds the connection, and the memory the literal has taken, for as
+/// long as the client likes. The time is the floor and the length at the least rate; a literal that is not there by
+/// then ends the session. The clock is a pair of instants, so that a test can say what time it is.
+#[derive(Debug)]
+pub(crate) struct LiteralClock {
+    serial: u64,
+    deadline: Instant,
+}
+
+impl LiteralClock {
+    /// How long a literal of `len` octets has.
+    pub(crate) fn allowance(len: usize, idle: Duration) -> Duration {
+        let seconds = u64::try_from(len).unwrap_or(u64::MAX) / LITERAL_MIN_RATE;
+        idle.min(LITERAL_FLOOR)
+            .saturating_add(Duration::from_secs(seconds))
+    }
+
+    /// Keep `clock` as the literal in flight says: begun when a literal has come that it was not for, and ended when
+    /// none is being read. `seen` is [`imapkit::Server::literal_in_flight`].
+    pub(crate) fn follow(
+        clock: &mut Option<Self>,
+        seen: Option<(u64, usize)>,
+        now: Instant,
+        idle: Duration,
+    ) {
+        match seen {
+            None => *clock = None,
+            Some((serial, len)) => {
+                if clock.as_ref().is_none_or(|c| c.serial != serial) {
+                    *clock = Some(Self {
+                        serial,
+                        deadline: now.checked_add(Self::allowance(len, idle)).unwrap_or(now),
+                    });
+                }
+            }
+        }
+    }
+
+    pub(crate) fn overdue(&self, now: Instant) -> bool {
+        now > self.deadline
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
     use imapkit::LiteralGate;
 
-    use super::LiteralBudget;
+    use super::{LITERAL_FLOOR, LITERAL_MIN_RATE, LiteralBudget, LiteralClock};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_literal_has_a_time_in_proportion_to_its_length_whatever_arrives_in_it() {
+        let idle = Duration::from_secs(1800);
+        let at = Instant::now();
+        let mut clock = None;
+        // A literal of 32 MiB: the floor and the time to send it at the least rate.
+        LiteralClock::follow(&mut clock, Some((1, 32 << 20)), at, idle);
+        let allowed = LITERAL_FLOOR + Duration::from_secs((32 << 20) / LITERAL_MIN_RATE);
+        let c = clock.as_ref().unwrap();
+        assert!(!c.overdue(at + allowed));
+        assert!(c.overdue(at + allowed + Duration::from_millis(1)));
+        // Seeing it again, later and with fewer octets to come, does not give it more time.
+        LiteralClock::follow(&mut clock, Some((1, 32 << 20)), at + allowed, idle);
+        assert!(
+            clock
+                .as_ref()
+                .unwrap()
+                .overdue(at + allowed + Duration::from_millis(1))
+        );
+        // Another literal starts its own clock, and none ends it.
+        let later = at + allowed;
+        LiteralClock::follow(&mut clock, Some((2, 10)), later, idle);
+        assert!(!clock.as_ref().unwrap().overdue(later + LITERAL_FLOOR));
+        assert!(
+            clock
+                .as_ref()
+                .unwrap()
+                .overdue(later + LITERAL_FLOOR + Duration::from_millis(1))
+        );
+        LiteralClock::follow(&mut clock, None, later, idle);
+        assert!(clock.is_none());
+        // Short idle times are the floor: the time is never more than the idle time and the length need.
+        assert_eq!(
+            LiteralClock::allowance(0, Duration::from_secs(2)),
+            Duration::from_secs(2)
+        );
+        assert!(LiteralClock::allowance(usize::MAX, idle) > LITERAL_FLOOR);
+    }
 
     #[test]
     fn a_literal_that_does_not_fit_is_refused_and_one_given_back_makes_room() {

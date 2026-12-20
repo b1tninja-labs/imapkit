@@ -10,7 +10,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 6 | 0 |
-| M5 | A server host: `imapkit-server` | 111 | 0 |
+| M5 | A server host: `imapkit-server` | 116 | 0 |
 
 ## Order across the mail family
 
@@ -249,6 +249,11 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). Every folder of 
 | [ok] | `imap.server.literal-gate`: a `LiteralGate` is asked before the continuation request of a synchronizing literal; a refusal is `NO [LIMIT]` with nothing read, and what was admitted is given back at completion, at a refused command, at BYE and when the server is dropped. | RFC 9051 §4.3 | `crates/imapkit/tests/server.rs::a_gate_refuses_a_literal_before_the_continuation_and_gets_it_back` |
 | [ok] | `imap.host.status-empty`: STATUS with no item is BAD and answers nothing (status-att-list has at least one item). | RFC 9051 §9 | `crates/imapkit-server/tests/folders.rs::folders_are_made_listed_selected_and_removed` |
 | [ok] | `imap.host.log-store-once`: the log line for a failed store says so once, whatever the error. | AGENTS.md invariant 7 | `crates/imapkit-server/src/session.rs::the_log_says_once_that_the_store_failed` |
+| [ok] | `imap.frame.nul-continues`: a NUL in a command's literal that is not a literal8 ends that command with a tagged BAD, where its octets end, and the session goes on; nothing of the content is kept. | RFC 9051 §4.3.1 | `crates/imapkit/tests/server.rs::a_nul_in_a_literal_is_a_bad_command_and_not_the_end_of_the_session` |
+| [ok] | `imap.host.nul-literal`: a NUL in the message of an APPEND is BAD, nothing is stored and the session goes on. | RFC 9051 §4.3.1 | `crates/imapkit-server/tests/append.rs::append_is_refused_for_what_cannot_be_stored` |
+| [ok] | `imap.server.literal-in-flight`: the server tells which literal is being read and the length it announced, so that a host can time the whole of it. | RFC 9051 §4.3 | `crates/imapkit/tests/server.rs::the_literal_being_read_is_told_apart_from_the_ones_before_and_after` |
+| [ok] | `imap.host.literal-deadline`: a literal that does not arrive whole in the floor (60 s, or the idle time if less) plus its length at 16 KiB a second ends the session with BYE, though octets keep arriving inside the idle time. | AGENTS.md invariant 4 | `crates/imapkit-server/tests/append.rs::a_client_that_drips_a_literal_is_cut_at_the_time_the_literal_has` |
+| [ok] | `imap.host.literal-clock`: the time of a literal is its own (a later literal has its own, none ends it) and follows its length. | AGENTS.md invariant 4 | `crates/imapkit-server/src/budget.rs::a_literal_has_a_time_in_proportion_to_its_length_whatever_arrives_in_it` |
 
 ## Open owner decisions
 

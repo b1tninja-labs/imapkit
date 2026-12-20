@@ -302,6 +302,15 @@ impl Server {
         Ok(server)
     }
 
+    /// The literal of a command that is being read, if one is: a number that tells it from the ones before and after
+    /// it (it counts the literals announced, and wraps), and the number of octets it announced. A host that wants a
+    /// time limit on the whole of a literal, which the idle time is not (an octet now and then restarts it), starts a
+    /// clock when the number changes and stops it when there is none. Only literals of commands are counted.
+    #[must_use]
+    pub fn literal_in_flight(&self) -> Option<(u64, usize)> {
+        self.framer.literal_in_flight()
+    }
+
     /// Ask `gate` before each synchronizing literal is read. See [`LiteralGate`].
     pub fn set_literal_gate(&mut self, gate: Arc<dyn LiteralGate>) {
         self.release_literals();
@@ -621,6 +630,13 @@ impl Server {
                 self.release_literals();
                 let (tag, _) = words(&line);
                 self.refuse(tag.as_deref(), bad("literal too large"))?;
+                Ok(None)
+            }
+            FrameEvent::NulInLiteral { line } => {
+                self.continuing = false;
+                self.release_literals();
+                let (tag, _) = words(&line);
+                self.refuse(tag.as_deref(), bad("NUL in a literal"))?;
                 Ok(None)
             }
             // A reader of commands does not stream.

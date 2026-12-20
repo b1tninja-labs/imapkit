@@ -133,6 +133,13 @@ pub enum FrameEvent {
         /// The command's first line, which begins with its tag. It may hold a password.
         line: Vec<u8>,
     },
+    /// Only for commands: a literal that is not a `literal8` held a NUL (RFC 9051 section 4.3.1). The octets were
+    /// counted, so the command ended where the client said, and the session can go on: answer a tagged `BAD`. The
+    /// content was not kept.
+    NulInLiteral {
+        /// The command's first line, which begins with its tag. It may hold a password.
+        line: Vec<u8>,
+    },
 }
 
 impl fmt::Debug for FrameEvent {
@@ -147,6 +154,7 @@ impl fmt::Debug for FrameEvent {
                 .finish_non_exhaustive(),
             Self::LiteralData(data) => write!(f, "LiteralData({} octets)", data.len()),
             Self::Refused { .. } => f.write_str("Refused"),
+            Self::NulInLiteral { .. } => f.write_str("NulInLiteral"),
         }
     }
 }
@@ -159,14 +167,20 @@ struct Pending {
     text: Vec<u8>,
     data: Vec<u8>,
     remaining: usize,
+    /// The length that was announced.
+    announced: usize,
     binary: bool,
     streamed: Option<u64>,
+    /// A command's literal that holds NUL, and is not `literal8`: what arrives is counted and dropped.
+    nul: bool,
 }
 
 /// An incremental reader of commands or of responses.
 ///
 /// Push what the transport delivered, then call [`next_event`](Self::next_event) until it returns `Ok(None)`.
 /// An error is permanent, because there is no safe place to resume.
+// The flags are facts about the stream that arrive independently of one another.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone)]
 pub struct Framer {
     buf: LineBuffer,
@@ -180,6 +194,10 @@ pub struct Framer {
     small_literals: usize,
     /// The command being read is `APPEND`.
     append_command: bool,
+    /// A literal of the command being read held NUL.
+    nul: bool,
+    /// How many literals have been announced.
+    announced: u64,
     /// Literals longer than this that hold a body section are delivered in pieces.
     stream_over: Option<usize>,
     refuse_oversized: bool,
@@ -218,6 +236,8 @@ impl Framer {
             total: 0,
             small_literals: 0,
             append_command: false,
+            nul: false,
+            announced: 0,
             stream_over: None,
             refuse_oversized: false,
             failed: None,
@@ -240,6 +260,12 @@ impl Framer {
     pub fn reject_oversized_literals(mut self) -> Self {
         self.refuse_oversized = true;
         self
+    }
+
+    /// The literal whose octets are being read: how many literals have been announced, counting this one, and the
+    /// length it announced. `None` between literals.
+    pub(crate) fn literal_in_flight(&self) -> Option<(u64, usize)> {
+        self.pending.as_ref().map(|p| (self.announced, p.announced))
     }
 
     /// The octets that the literal being waited for is still to bring.
@@ -271,6 +297,7 @@ impl Framer {
         self.pending = None;
         self.total = 0;
         self.small_literals = 0;
+        self.nul = false;
     }
 
     /// The next line as it is, for the continuation lines of `AUTHENTICATE` and `IDLE`, which are not commands.
@@ -322,27 +349,32 @@ impl Framer {
     }
 
     /// Fill the announced literal, or hand over the next piece of a streamed one.
-    fn fill(&mut self) -> Result<Fill, Error> {
+    fn fill(&mut self) -> Fill {
         let Some(p) = &mut self.pending else {
-            return Ok(Fill::Done);
+            return Fill::Done;
         };
         while p.remaining > 0 {
             let got = self.buf.take(p.remaining.min(PIECE));
             if got.is_empty() {
-                return Ok(Fill::More);
+                return Fill::More;
             }
             // RFC 9051 section 9: a CHAR8 is never NUL. A server that sends one anyway cannot smuggle
             // anything inside a counted block, so only commands are refused.
+            // The octets are counted, so the command can be read to its end and answered; none are kept.
             if self.commands && !p.binary && got.contains(&0) {
-                return Err(Error::Syntax("NUL in a literal"));
+                p.nul = true;
+                p.data = Vec::new();
             }
             p.remaining -= got.len();
             if p.streamed.is_some() {
-                return Ok(Fill::Piece(got));
+                return Fill::Piece(got);
             }
-            p.data.extend_from_slice(&got);
+            if !p.nul {
+                p.data.extend_from_slice(&got);
+            }
         }
         if let Some(p) = self.pending.take() {
+            self.nul |= p.nul;
             self.segments.push(Segment {
                 text: p.text,
                 literal: Some(Literal {
@@ -352,7 +384,7 @@ impl Framer {
                 }),
             });
         }
-        Ok(Fill::Done)
+        Fill::Done
     }
 
     fn line(&mut self) -> Result<Option<Vec<u8>>, Error> {
@@ -381,9 +413,25 @@ impl Framer {
         !(self.append_command && (!first || has_argument(text)))
     }
 
+    /// The end of a command or response: its segments, or the report of a NUL in one of its literals.
+    fn finish(&mut self) -> FrameEvent {
+        self.total = 0;
+        self.small_literals = 0;
+        let segments = mem::take(&mut self.segments);
+        if mem::take(&mut self.nul) {
+            let line = segments
+                .into_iter()
+                .next()
+                .map(|s| s.text)
+                .unwrap_or_default();
+            return FrameEvent::NulInLiteral { line };
+        }
+        FrameEvent::Frame(Frame { segments })
+    }
+
     fn advance(&mut self) -> Result<Option<FrameEvent>, Error> {
         loop {
-            match self.fill()? {
+            match self.fill() {
                 Fill::Done => {}
                 Fill::More => return Ok(None),
                 Fill::Piece(data) => return Ok(Some(FrameEvent::LiteralData(data))),
@@ -407,11 +455,7 @@ impl Framer {
                     text: line,
                     literal: None,
                 });
-                self.total = 0;
-                self.small_literals = 0;
-                return Ok(Some(FrameEvent::Frame(Frame {
-                    segments: mem::take(&mut self.segments),
-                })));
+                return Ok(Some(self.finish()));
             };
             if m.non_sync && !self.commands {
                 return Err(Error::Syntax("non-synchronizing literal from a server"));
@@ -468,13 +512,16 @@ impl Framer {
                 self.small_literals = self.small_literals.saturating_add(m.len);
             }
             line.truncate(m.start);
+            self.announced = self.announced.wrapping_add(1);
             // The announced length is the peer's word: grow as the octets arrive.
             self.pending = Some(Pending {
                 text: line,
                 data: Vec::new(),
                 remaining: m.len,
+                announced: m.len,
                 binary: m.binary,
                 streamed: begin.is_some().then_some(m.len as u64),
+                nul: false,
             });
             if begin.is_some() {
                 return Ok(begin);

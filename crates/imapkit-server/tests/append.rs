@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 
 use std::time::Duration;
 
-use common::{Running, Scratch, Spy, alice, mail, serving, validity, wait_for_bye};
+use common::{Running, Scratch, Spy, alice, mail, serving, validity};
 use mxkit_host::{Folder, MailStore, StoreError};
 
 fn count(store: &impl MailStore, folder: &str) -> usize {
@@ -169,10 +169,13 @@ fn append_is_refused_for_what_cannot_be_stored() {
     }
     let reply = peer.append("Sent \"17-Jul-1996 02:44:25 -0700\" (\\Seen)", &body);
     assert!(reply.contains(" BAD "), "{reply}");
-    // A NUL in the message ends the session before the store is asked (the framer refuses it); nothing is stored.
+    // A NUL in the message is a BAD command (RFC 9051 section 4.3.1: a binary string needs `literal8`, which is not
+    // offered), answered where the literal ends; the session goes on and the store is not asked.
     let mut nul = server.signed_in();
     nul.write(b"n APPEND Sent {5+}\r\nb\0c\r\n\r\n");
-    assert!(wait_for_bye(&mut nul).contains("NUL in a literal"));
+    assert!(nul.until("n").contains("n BAD NUL in a literal"));
+    nul.ok("NOOP");
+    assert_eq!(count(&store, "Sent"), 0);
     // A message that is no message at all, and an empty one.
     let reply = peer.append("Sent", b"");
     assert!(reply.contains("NO [CANNOT]"), "{reply}");
@@ -285,4 +288,45 @@ fn a_literal_of_a_command_other_than_append_is_small() {
     let body = mail("big", &"b".repeat(100_000));
     let reply = peer.append("INBOX", &body);
     assert!(reply.contains("APPENDUID"), "{reply}");
+}
+
+#[test]
+fn a_client_that_drips_a_literal_is_cut_at_the_time_the_literal_has() {
+    let scratch = Scratch::new();
+    // The idle time is 2 s, and so is the time of a literal of this length: the floor, the idle time if less.
+    let server = Running::start(&scratch, "idle-timeout 2\n");
+    let mut peer = server.signed_in();
+    assert_eq!(begin(&mut peer, "d", 100), "+ Ready");
+    let began = std::time::Instant::now();
+    // One octet every 0.7 s is never idle for 2 s, and would take over a minute to be the literal.
+    let mut sent = 0;
+    let bye = loop {
+        assert!(
+            sent < 10,
+            "the connection was kept for {:?}",
+            began.elapsed()
+        );
+        peer.write(b"x");
+        sent += 1;
+        if let Some(line) = peer.line(Duration::from_millis(700)) {
+            break line;
+        }
+    };
+    assert!(bye.starts_with("* BYE "), "{bye}");
+    assert!(bye.contains("too slowly"), "{bye}");
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    // A literal that arrives in its time is not troubled, however slowly it comes at first.
+    let mut peer = server.signed_in();
+    let message = mail("late", "body");
+    assert_eq!(begin(&mut peer, "e", message.len()), "+ Ready");
+    for piece in message.chunks(message.len() / 3 + 1) {
+        peer.write(piece);
+        peer.fill(Duration::from_millis(300));
+    }
+    peer.write(b"\r\n");
+    assert!(peer.until("e").contains("e OK"));
 }

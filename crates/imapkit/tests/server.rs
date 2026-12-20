@@ -959,3 +959,54 @@ fn a_gate_refuses_a_literal_before_the_continuation_and_gets_it_back() {
     two.bye("going").unwrap();
     assert_eq!(budget.held.load(SeqCst), 0);
 }
+
+/// RFC 9051 section 4.3.1: a binary string is not permitted outside a `literal8`. The octets of a literal are
+/// counted, so the command is answered with `BAD` where it ends and the session goes on, with nothing of it kept.
+#[test]
+fn a_nul_in_a_literal_is_a_bad_command_and_not_the_end_of_the_session() {
+    for (client, tag) in [
+        ("n APPEND x {3+}\r\na\0b\r\n", "n"),
+        ("n RENAME a {3+}\r\na\0b\r\n", "n"),
+    ] {
+        let mut server = in_state(State::Authenticated);
+        assert_eq!(feed(&mut server, client), [], "{client:?}");
+        assert_eq!(sent(&mut server), format!("{tag} BAD NUL in a literal\r\n"));
+        // The next command is read.
+        assert_eq!(command(&mut server, "m NOOP\r\n").0, "NOOP");
+    }
+    // Waiting for the continuation request, with the content in pieces and a second literal after the NUL.
+    let mut server = in_state(State::Authenticated);
+    assert_eq!(feed(&mut server, "n RENAME {3}\r\n"), []);
+    assert_eq!(sent(&mut server), "+ Ready\r\n");
+    assert_eq!(feed(&mut server, "a\0b {1}\r\n"), []);
+    assert_eq!(sent(&mut server), "+ Ready\r\n");
+    assert_eq!(feed(&mut server, "c\r\n"), []);
+    assert_eq!(sent(&mut server), "n BAD NUL in a literal\r\n");
+    assert_eq!(command(&mut server, "m NOOP\r\n").0, "NOOP");
+    ok(&mut server);
+    // A literal8 may hold one, in an APPEND.
+    assert_eq!(
+        command(&mut server, "d APPEND x ~{3+}\r\na\0b\r\n"),
+        ("APPEND".into(), 2)
+    );
+}
+
+/// A host that wants a time for the whole of a literal needs to know which literal is being read.
+#[test]
+fn the_literal_being_read_is_told_apart_from_the_ones_before_and_after() {
+    let mut server = in_state(State::Authenticated);
+    assert_eq!(server.literal_in_flight(), None);
+    assert_eq!(feed(&mut server, "a RENAME {5}\r\n"), []);
+    let (first, len) = server.literal_in_flight().unwrap();
+    assert_eq!(len, 5);
+    // Octets of it arriving do not make it another, nor change its length.
+    assert_eq!(feed(&mut server, "ab"), []);
+    assert_eq!(server.literal_in_flight(), Some((first, 5)));
+    assert_eq!(feed(&mut server, "cde {3+}\r\nxyz\r\n").len(), 1);
+    // The command is over, and nothing is being read.
+    assert_eq!(server.literal_in_flight(), None);
+    ok(&mut server);
+    assert_eq!(feed(&mut server, "b RENAME {5+}\r\n"), []);
+    let (second, _) = server.literal_in_flight().unwrap();
+    assert_ne!(first, second);
+}
