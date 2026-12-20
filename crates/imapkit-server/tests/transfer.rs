@@ -177,6 +177,37 @@ fn a_stop_during_a_copy_removes_the_copies_made() {
 }
 
 #[test]
+fn a_stop_during_a_move_tells_the_client_what_moved_and_then_says_bye() {
+    let scratch = Scratch::new();
+    for i in 0..4 {
+        scratch.deliver(1000 + i, &mail(&format!("m{i}"), "body"));
+    }
+    let spy = Spy::new(scratch.store());
+    spy.create_folder(&alice(), &folder("Archive")).unwrap();
+    let server = Running::with(scratch.settings(""), scratch.users(), spy.clone());
+    let mut peer = server.selected();
+    let stop = server.stop.clone();
+    *spy.on_move.lock().unwrap() = Some(Arc::new(move |n| {
+        if n == 2 {
+            stop.stop();
+        }
+    }));
+    peer.write(b"m MOVE 1:4 Archive\r\n");
+    let text = common::wait_for_bye(&mut peer);
+    assert_eq!(spy.moves.load(Ordering::SeqCst), 2);
+    assert!(!text.contains("m OK"), "{text}");
+    // Two moved, and the client is told so: COPYUID, the two EXPUNGEs, then the BYE, in that order.
+    let copyuid = text.find("* OK [COPYUID ").expect("COPYUID");
+    assert!(text.contains(" 1:2 1:2] moved"), "{text}");
+    let first = text.find("* 1 EXPUNGE").expect("EXPUNGE");
+    assert_eq!(text.matches("* 1 EXPUNGE").count(), 2, "{text}");
+    let bye = text.find("* BYE").expect("BYE");
+    assert!(copyuid < first && first < bye, "{text}");
+    assert_eq!(listed(&*spy, "Archive").len(), 2);
+    assert_eq!(listed(&*spy, "INBOX").len(), 2);
+}
+
+#[test]
 fn move_moves_and_answers_copyuid_before_the_expunges() {
     let (_scratch, server, store) = setup(3);
     let mut peer = server.selected();

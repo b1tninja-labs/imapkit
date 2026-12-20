@@ -260,8 +260,9 @@ impl Connection<'_> {
         let mut failure = None;
         let mut interrupted = None;
         for &(index, entry) in wanted {
-            if let Some(next) = self.interrupted() {
-                interrupted = Some(next);
+            // Not told yet: what was moved is said first, and the `BYE` after it.
+            if let Some(text) = self.stopping() {
+                interrupted = Some(text);
                 break;
             }
             let result = if same {
@@ -316,11 +317,12 @@ impl Connection<'_> {
         }
         let gone: HashSet<MessageId> = moved.iter().map(|(_, entry, _)| entry.id).collect();
         self.drop_entries(&gone, false)?;
+        if let Some(text) = interrupted {
+            // The client knows what moved, and why the link ends.
+            return Ok(self.say_bye(text));
+        }
         if same && self.sync()? == Next::Close {
             return Ok(Next::Close);
-        }
-        if let Some(next) = interrupted {
-            return Ok(next);
         }
         match failure {
             Some(e) => self.transfer_failed(e, 0),

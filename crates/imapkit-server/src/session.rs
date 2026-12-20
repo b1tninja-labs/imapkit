@@ -407,21 +407,35 @@ impl Connection<'_> {
         self.server.send_owned(data).map_err(io::Error::other)
     }
 
-    /// Whether a long command is to stop now: the server is stopping, or the idle or sign-in time ran out while
-    /// the command was at work. The client is told, and `Some` says to close. Nothing a command has not finished is
-    /// kept: `EXPUNGE` removes in one step after its last check.
+    /// Whether a long command is to stop now, without telling the client: the server is stopping, or the idle or
+    /// sign-in time ran out while the command was at work. `Some(Some(text))` is a stop with the `BYE` text to send,
+    /// `Some(None)` a stop in silence. A command that has done part of its work says what it did, and then calls
+    /// [`say_bye`](Self::say_bye): the `BYE` ends the answers, so it comes last.
+    fn stopping(&self) -> Option<Option<&'static str>> {
+        if self.shared.stop.load(Ordering::SeqCst) {
+            return Some(Some("server shutting down"));
+        }
+        match self.expired() {
+            Expiry::No => None,
+            Expiry::Silent => Some(None),
+            Expiry::Bye(text) => Some(Some(text)),
+        }
+    }
+
+    /// The `BYE` of a stop found by [`stopping`](Self::stopping), and the order to close.
+    fn say_bye(&mut self, text: Option<&'static str>) -> Next {
+        if let Some(text) = text {
+            let _ = self.server.bye(text);
+        }
+        Next::Close
+    }
+
+    /// Whether a long command is to stop now: as [`stopping`](Self::stopping), and the client is told at once. The
+    /// `Some` says to close. Nothing a command has not finished is kept: `EXPUNGE` removes in one step after its
+    /// last check.
     fn interrupted(&mut self) -> Option<Next> {
-        let text = if self.shared.stop.load(Ordering::SeqCst) {
-            "server shutting down"
-        } else {
-            match self.expired() {
-                Expiry::No => return None,
-                Expiry::Silent => return Some(Next::Close),
-                Expiry::Bye(text) => text,
-            }
-        };
-        let _ = self.server.bye(text);
-        Some(Next::Close)
+        let text = self.stopping()?;
+        Some(self.say_bye(text))
     }
 
     fn done(&mut self, status: Status, code: Option<Code>, text: &str) -> io::Result<Next> {

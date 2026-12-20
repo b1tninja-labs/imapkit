@@ -10,7 +10,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 6 | 0 |
-| M5 | A server host: `imapkit-server` | 100 | 0 |
+| M5 | A server host: `imapkit-server` | 101 | 0 |
 
 ## Order across the mail family
 
@@ -238,6 +238,7 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). Every folder of 
 | [ok] | `imap.host.search-linear`: a text is found in one pass whatever the lengths, ignoring ASCII case. | RFC 9051 §6.4.4 | `crates/imapkit-server/src/search.rs::a_long_needle_over_a_long_text_is_one_pass` |
 | [ok] | `imap.host.plain-debug`: the names of an AUTHENTICATE PLAIN message are not in Debug output. | AGENTS.md invariant 7 | `crates/imapkit-server/src/session.rs::a_plain_sign_in_prints_no_name` |
 | [ok] | `imap.server.send-owned`: Server::send_owned writes what send writes, keeps its rules and does not copy the data first. | RFC 9051 §7.5.1 | `crates/imapkit/tests/server.rs::send_owned_writes_what_send_writes_and_keeps_its_rules` |
+| [ok] | `imap.host.move-stopped`: a stop or the idle time ending a MOVE part way says what moved first (untagged OK [COPYUID], the EXPUNGEs), and then `* BYE`; the client is never left with a bare EOF. | RFC 9051 §6.4.8 | `crates/imapkit-server/tests/transfer.rs::a_stop_during_a_move_tells_the_client_what_moved_and_then_says_bye` |
 
 ## Open owner decisions
 

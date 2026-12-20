@@ -459,6 +459,8 @@ pub struct Spy {
     pub on_list: Mutex<Option<Counter>>,
     /// Run at each call of `copy_to`, with the number of the call, before the copy is made.
     pub on_copy: Mutex<Option<Counter>>,
+    /// Run at each call of `move_to`, with the number of the call, before the move is made.
+    pub on_move: Mutex<Option<Counter>>,
     pub opens: AtomicUsize,
     pub lists: AtomicUsize,
     pub updates: AtomicUsize,
@@ -492,6 +494,7 @@ impl Spy {
             on_batch: Mutex::new(None),
             on_list: Mutex::new(None),
             on_copy: Mutex::new(None),
+            on_move: Mutex::new(None),
             opens: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
             updates: AtomicUsize::new(0),
@@ -607,6 +610,10 @@ impl MailStore for Spy {
         folder: &Folder,
     ) -> Result<u32, StoreError> {
         tick(&self.moves, &self.fail_move)?;
+        let hook = self.on_move.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(self.moves.load(Ordering::SeqCst));
+        }
         self.inner.move_to(account, id, folder)
     }
 
