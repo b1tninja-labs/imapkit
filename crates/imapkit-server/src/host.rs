@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use mxkit_host::{Identity, MailStore};
 
+use crate::budget::LiteralBudget;
 use crate::config::{Settings, is_loopback};
 use crate::guard::{ACCOUNTS, Bounds, CAPACITY, Guard, max_delay};
 use crate::log;
@@ -23,6 +24,8 @@ pub(crate) struct Shared {
     pub(crate) store: Arc<dyn MailStore>,
     pub(crate) certificate: Certificate,
     pub(crate) stop: Arc<AtomicBool>,
+    /// The octets of literals that every connection holds, together.
+    pub(crate) literals: Arc<LiteralBudget>,
 }
 
 /// Why a server did not start.
@@ -129,6 +132,7 @@ impl Host {
             settings.trusted_networks.clone(),
         );
         let shared = Arc::new(Shared {
+            literals: Arc::new(LiteralBudget::new(settings.max_literal_memory)),
             settings,
             identity,
             store,

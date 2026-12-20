@@ -19,6 +19,10 @@ pub struct Limits {
     pub line: usize,
     /// The longest literal.
     pub literal: usize,
+    /// In a reader of commands, the longest literal of any command but `APPEND`'s message, and the most octets of
+    /// literals in all of one such command. RFC 7888 section 4 says an implementation can generally impose much
+    /// lower limits on literals for every command other than `APPEND`. Not above [`literal`](Self::literal).
+    pub command_literal: usize,
     /// The longest whole command or response: its lines and literals together.
     pub total: usize,
     /// The longest non-synchronizing literal accepted in a command (RFC 9051 section 4.3 gives 4096).
@@ -37,6 +41,7 @@ impl Default for Limits {
         Self {
             line: 1 << 20,
             literal: 32 << 20,
+            command_literal: 32 << 20,
             total: 64 << 20,
             non_sync_literal: 4096,
             nodes: 100_000,
@@ -171,6 +176,10 @@ pub struct Framer {
     pending: Option<Pending>,
     /// Octets of the command or response being read.
     total: usize,
+    /// Octets of the literals of the command being read that [`Limits::command_literal`] counts.
+    small_literals: usize,
+    /// The command being read is `APPEND`.
+    append_command: bool,
     /// Literals longer than this that hold a body section are delivered in pieces.
     stream_over: Option<usize>,
     refuse_oversized: bool,
@@ -207,6 +216,8 @@ impl Framer {
             segments: Vec::new(),
             pending: None,
             total: 0,
+            small_literals: 0,
+            append_command: false,
             stream_over: None,
             refuse_oversized: false,
             failed: None,
@@ -229,6 +240,11 @@ impl Framer {
     pub fn reject_oversized_literals(mut self) -> Self {
         self.refuse_oversized = true;
         self
+    }
+
+    /// The octets that the literal being waited for is still to bring.
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.as_ref().map_or(0, |p| p.remaining)
     }
 
     pub(crate) fn limits(&self) -> Limits {
@@ -254,6 +270,7 @@ impl Framer {
         self.segments = Vec::new();
         self.pending = None;
         self.total = 0;
+        self.small_literals = 0;
     }
 
     /// The next line as it is, for the continuation lines of `AUTHENTICATE` and `IDLE`, which are not commands.
@@ -350,6 +367,20 @@ impl Framer {
         })
     }
 
+    /// Whether the literal that ends `text`, a line of the command being read, is one that
+    /// [`Limits::command_literal`] limits: any but the message of an `APPEND`.
+    fn counts_small(&mut self, text: &[u8]) -> bool {
+        if !self.commands {
+            return false;
+        }
+        let first = self.segments.is_empty();
+        // Read once for a command: its first line can be as long as a line may be.
+        if first {
+            self.append_command = is_append(text);
+        }
+        !(self.append_command && (!first || has_argument(text)))
+    }
+
     fn advance(&mut self) -> Result<Option<FrameEvent>, Error> {
         loop {
             match self.fill()? {
@@ -377,6 +408,7 @@ impl Framer {
                     literal: None,
                 });
                 self.total = 0;
+                self.small_literals = 0;
                 return Ok(Some(FrameEvent::Frame(Frame {
                     segments: mem::take(&mut self.segments),
                 })));
@@ -390,12 +422,23 @@ impl Framer {
                 let first = self.segments.first().map_or(&line[..], |s| &s.text);
                 fetch_sequence(first).zip(section_item(line.get(..m.start).unwrap_or(&[])))
             };
+            let small = self.counts_small(&line[..m.start]);
             let limit = if section.is_some() {
                 self.limits.streamed
+            } else if small {
+                self.limits.literal.min(self.limits.command_literal)
             } else {
                 self.limits.literal
             };
-            let over = if m.len > limit || (m.non_sync && m.len > self.limits.non_sync_literal) {
+            let over = if m.len > limit
+                || (m.non_sync && m.len > self.limits.non_sync_literal)
+                || (small
+                    && m.len
+                        > self
+                            .limits
+                            .command_literal
+                            .saturating_sub(self.small_literals))
+            {
                 Some(Oversize::Literal)
             } else if section.is_none() && m.len > self.limits.total.saturating_sub(self.total) {
                 Some(Oversize::Total)
@@ -408,6 +451,7 @@ impl Framer {
                 }
                 let segments = mem::take(&mut self.segments);
                 self.total = 0;
+                self.small_literals = 0;
                 return Ok(Some(FrameEvent::Refused {
                     line: segments.into_iter().next().map_or(line, |s| s.text),
                 }));
@@ -419,6 +463,9 @@ impl Framer {
             });
             if begin.is_none() {
                 self.total = self.total.saturating_add(m.len);
+            }
+            if small {
+                self.small_literals = self.small_literals.saturating_add(m.len);
             }
             line.truncate(m.start);
             // The announced length is the peer's word: grow as the octets arrive.
@@ -437,6 +484,20 @@ impl Framer {
             }
         }
     }
+}
+
+/// Whether the command whose first line is `line` is `APPEND`.
+fn is_append(line: &[u8]) -> bool {
+    // The tag can be long, and the name of the command is the second word.
+    line.split(|&b| b == b' ')
+        .nth(1)
+        .is_some_and(|w| w.eq_ignore_ascii_case(b"APPEND"))
+}
+
+/// Whether the first line of a command has an argument after the name of the command. For `APPEND`, a literal that
+/// follows none is the mailbox name, and the one that follows the name is the message.
+fn has_argument(text: &[u8]) -> bool {
+    text.split(|&b| b == b' ').skip(2).any(|w| !w.is_empty())
 }
 
 /// Whether a response line is untagged data. Status responses, tagged responses and continuation requests end

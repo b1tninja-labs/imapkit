@@ -216,3 +216,73 @@ fn what_the_store_refuses_is_said_with_the_code_that_fits() {
     let reply = peer.append("Sent", &body);
     assert!(reply.contains("APPENDUID"), "{reply}");
 }
+
+/// What `APPEND` has to wait for, as `append` does, up to the continuation request. `None` when the answer is not one.
+fn begin(peer: &mut common::Peer, tag: &str, size: usize) -> String {
+    peer.write(format!("{tag} APPEND INBOX {{{size}}}\r\n").as_bytes());
+    peer.line(Duration::from_secs(30)).expect("an answer")
+}
+
+#[test]
+fn the_literals_held_by_all_connections_are_bounded_by_a_budget() {
+    let scratch = Scratch::new();
+    // The bound of an APPEND is 8192 octets, and 30000 are held at most by all: three of them, not four.
+    let server = Running::start(&scratch, "max-append 8192\nmax-literal-memory 30000\n");
+    let size = 8192;
+    let mut holders: Vec<_> = (0..3).map(|_| server.signed_in()).collect();
+    for (i, peer) in holders.iter_mut().enumerate() {
+        assert_eq!(begin(peer, "h", size), "+ Ready", "holder {i}");
+        // Part of it arrives and the rest does not: the literal is in flight.
+        peer.write(&[b'x'; 100]);
+    }
+    let mut fourth = server.signed_in();
+    let refused = begin(&mut fourth, "f", size);
+    assert!(refused.starts_with("f NO [LIMIT] "), "{refused}");
+    // The refusal is a completion: the connection goes on, and nothing of the literal was asked for.
+    fourth.ok("NOOP");
+    // A small command is not held up by the budget's being spent: its literals are small, and the fourth one
+    // is not the one that would not fit.
+    let mut other = server.signed_in();
+    assert!(other.run("LIST \"\" {1}\r\n*").contains("OK"));
+    // One finishes (stored or refused, either gives the octets back).
+    let first = &mut holders[0];
+    first.write(&vec![b'y'; size - 100]);
+    first.write(b"\r\n");
+    first.until("h");
+    // Now the fourth fits.
+    assert_eq!(begin(&mut fourth, "g", size), "+ Ready");
+    // A connection that goes away in the middle of a literal gives its octets back too.
+    drop(holders);
+    // The server notices the closed connections as it reads, which is soon and not at once: ask again.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while begin(&mut other, "o", size) != "+ Ready" {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the budget stayed spent"
+        );
+    }
+}
+
+#[test]
+fn a_literal_of_a_command_other_than_append_is_small() {
+    let scratch = Scratch::new();
+    let server = Running::start(&scratch, "");
+    let mut peer = server.signed_in();
+    // 8192 octets and no more, before the continuation request is sent.
+    for command in ["SELECT", "CREATE", "STATUS", "LIST \"\""] {
+        peer.write(format!("p {command} {{8193}}\r\n").as_bytes());
+        let reply = peer.line(Duration::from_secs(30)).expect("an answer");
+        assert_eq!(reply, "p BAD literal too large", "{command}");
+    }
+    peer.write(b"p CREATE {8192}\r\n");
+    assert_eq!(peer.line(Duration::from_secs(30)).unwrap(), "+ Ready");
+    peer.write(&vec![b'a'; 8192]);
+    peer.write(b"\r\n");
+    // 8192 octets is more than a name may be (255): refused as a name, not as a literal.
+    let reply = peer.until("p");
+    assert!(reply.contains("p NO [CANNOT]"), "{reply}");
+    // The message of an APPEND has the large limit.
+    let body = mail("big", &"b".repeat(100_000));
+    let reply = peer.append("INBOX", &body);
+    assert!(reply.contains("APPENDUID"), "{reply}");
+}

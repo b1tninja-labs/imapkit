@@ -2,6 +2,7 @@
 
 use alloc::format;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
 use core::mem;
@@ -161,6 +162,21 @@ fn privacy_required() -> Refusal {
     (Status::No, Some(code), "TLS is required")
 }
 
+/// A say in whether a literal may be read, for what a host holds across connections, such as a budget of memory for
+/// literals in flight.
+///
+/// [`Server`] asks before it sends the continuation request of a synchronizing literal, and refuses the command with
+/// `NO [LIMIT]` when the answer is no, so that the client sends nothing (RFC 9051 section 4.3: the server may answer
+/// a command that has a literal without a continuation request). A literal that was admitted is given back
+/// once the command it belongs to is over: completed, refused, or the session is dropped. A non-synchronizing
+/// literal is not asked about: it is on its way already, and at most [`Limits::non_sync_literal`] long.
+pub trait LiteralGate: Send + Sync {
+    /// Whether a literal of `len` octets may be read now. When it may, `len` is held until [`release`](Self::release).
+    fn admit(&self, len: usize) -> bool;
+    /// Give back `len` octets that were admitted.
+    fn release(&self, len: usize);
+}
+
 /// The server end of one IMAP connection. It moves no octets and holds no mail.
 ///
 /// Feed it what arrived with [`receive`](Self::receive), call [`poll`](Self::poll) until it returns `Ok(None)`,
@@ -180,6 +196,11 @@ pub struct Server {
     phase: Phase,
     /// A continuation request was sent for the command being read.
     continuing: bool,
+    gate: Option<Arc<dyn LiteralGate>>,
+    /// The tag of the command being read, kept while there is a gate and the command has more than one literal.
+    literal_tag: Option<String>,
+    /// The octets of literals that `gate` admitted and has not been given back.
+    held: usize,
 }
 
 impl fmt::Debug for Server {
@@ -263,6 +284,9 @@ impl Server {
             state,
             phase: Phase::Ready,
             continuing: false,
+            gate: None,
+            literal_tag: None,
+            held: 0,
         };
         let status = if server.config.preauth {
             Status::PreAuth
@@ -276,6 +300,48 @@ impl Server {
             text: "ready".into(),
         }))?;
         Ok(server)
+    }
+
+    /// Ask `gate` before each synchronizing literal is read. See [`LiteralGate`].
+    pub fn set_literal_gate(&mut self, gate: Arc<dyn LiteralGate>) {
+        self.release_literals();
+        self.gate = Some(gate);
+    }
+
+    /// Give back the literals that the gate admitted for the command that is over.
+    fn release_literals(&mut self) {
+        if let (Some(gate), 1..) = (&self.gate, self.held) {
+            gate.release(self.held);
+        }
+        self.held = 0;
+    }
+
+    /// Ask the gate about the literal that waits for a continuation request. `false` when the command was refused
+    /// instead, and dropped.
+    fn admit_literal(&mut self, tag: Option<&str>) -> Result<bool, ServerError> {
+        let len = self.framer.pending_len();
+        let Some(gate) = &self.gate else {
+            return Ok(true);
+        };
+        if gate.admit(len) {
+            self.held = self.held.saturating_add(len);
+            return Ok(true);
+        }
+        self.framer.abandon();
+        self.release_literals();
+        let code = Code::Other {
+            name: "LIMIT".into(),
+            arguments: None,
+        };
+        self.refuse(
+            tag,
+            (
+                Status::No,
+                Some(code),
+                "the server holds as much as it may of what is being sent, try again later",
+            ),
+        )?;
+        Ok(false)
     }
 
     /// The session state.
@@ -498,27 +564,45 @@ impl Server {
         match event {
             FrameEvent::Frame(frame) => {
                 self.continuing = false;
-                if let Ok(command) = CommandLine::parse(&frame, &self.limits) {
-                    return self.command(command);
+                let event = if let Ok(command) = CommandLine::parse(&frame, &self.limits) {
+                    self.command(command)?
+                } else {
+                    let (tag, _) = words(frame.line());
+                    self.refuse(tag.as_deref(), bad("syntax error"))?;
+                    None
+                };
+                // What a command that the application never sees held is not held any longer.
+                if !matches!(event, Some(ServerEvent::Command(_))) {
+                    self.release_literals();
                 }
-                let (tag, _) = words(frame.line());
-                self.refuse(tag.as_deref(), bad("syntax error"))?;
-                Ok(None)
+                Ok(event)
             }
             // Refusing now keeps the client from sending what would only be thrown away, a password
             // included.
             // The first line and the state are the same for every further literal of the command, and reading
             // them again would cost that line each time.
             FrameEvent::Continue if self.continuing => {
-                self.continuation(b"Ready")?;
+                // The tag was found for the first literal: the first line may be long, and is not read again.
+                let tag = self.literal_tag.take();
+                let admitted = self.admit_literal(tag.as_deref());
+                self.literal_tag = tag;
+                if admitted? {
+                    self.continuation(b"Ready")?;
+                } else {
+                    self.continuing = false;
+                }
                 Ok(None)
             }
             FrameEvent::Continue => {
                 let (tag, name) = words(self.framer.first_line());
                 match self.allowed(&name) {
                     Ok(()) if tag.is_some() => {
-                        self.continuation(b"Ready")?;
-                        self.continuing = true;
+                        if self.admit_literal(tag.as_deref())? {
+                            self.continuation(b"Ready")?;
+                            self.continuing = true;
+                            // Only for a gate that may refuse a later literal, which would need it.
+                            self.literal_tag = self.gate.is_some().then_some(tag).flatten();
+                        }
                     }
                     Ok(()) => {
                         self.framer.abandon();
@@ -526,6 +610,7 @@ impl Server {
                     }
                     Err(refusal) => {
                         self.framer.abandon();
+                        self.release_literals();
                         self.refuse(tag.as_deref(), refusal)?;
                     }
                 }
@@ -533,6 +618,7 @@ impl Server {
             }
             FrameEvent::Refused { line } => {
                 self.continuing = false;
+                self.release_literals();
                 let (tag, _) = words(&line);
                 self.refuse(tag.as_deref(), bad("literal too large"))?;
                 Ok(None)
@@ -764,6 +850,7 @@ impl Server {
         }
         self.tagged(&current.tag, status, code, text)?;
         self.phase = Phase::Ready;
+        self.release_literals();
         let ok = status == Status::Ok;
         match current.name.as_str() {
             "LOGIN" | "AUTHENTICATE" if ok => {
@@ -808,6 +895,13 @@ impl Server {
             text: text.into(),
         }))?;
         self.state = State::Logout;
+        self.release_literals();
         Ok(())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.release_literals();
     }
 }

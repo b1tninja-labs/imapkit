@@ -120,6 +120,22 @@ The settings file is lines of `key value`; `#` starts a comment; an unknown or r
 | `max-connections`, `max-per-peer` | Connection limits | 100, 10 |
 | `max-messages` | Messages listed per mailbox | 20000 |
 | `max-append` | Largest message `APPEND` takes, in octets (4096 to 268435456); the bound is the smaller of this and `max-message` | 33554432 |
+| `max-literal-memory` | The most octets of literals that all connections hold at once (4096 to 68719476736; not less than the `APPEND` bound plus 16384): a literal that would go past it is refused with `NO [LIMIT]` before any octet is read, and the client may try again. A message being stored is held about one and a half times as long, so memory is a little over this number, not a multiple of it | 268435456, or twice the `APPEND` bound if that is more |
+
+Literal limits: only the message of an `APPEND` may be as long as `max-append`; every other literal of every other
+command, the name of the mailbox of an `APPEND` included, is at most 8192 octets, and all the literals of one such
+command together are too (RFC 7888 section 4: much lower limits than for `APPEND` are generally possible). A
+synchronizing literal over a limit gets `BAD literal too large` where the continuation request would be; a
+non-synchronizing one over 4096 (`LITERAL-`) ends the session with `BYE`, as that section's second choice. There is
+no byte quota here: how much an account may store belongs to the mail store (`mxkit-host`), which has none yet, so
+`APPEND` and `COPY` are limited by `max-messages` and the disk only.
+
+Work: the matcher of a `LIST` pattern costs the pattern's length once and each folder's name length (the pattern is at
+most 512 octets). Each connection also has a bucket of 4 million matcher steps that is given back at 4 million a second
+(a `LIST` costs 2000 more for the folder list): a command that overdraws it is answered late, and the next command is
+not read until then, so a client that pipelines `LIST` commands is slowed to that rate and cannot keep a core busy
+with a few kilobytes a second. Other commands are bounded by their own limits (sets of at most 4096 ranges, texts of at
+most 1024 octets) and by the idle clock, which restarts on any octet the client sends.
 
 Failed sign-ins slow, and refuse nothing: after `auth-failures-per-window` failures of one account from one address,
 that account's `LOGIN` and `AUTHENTICATE` attempts from there wait 1 s, 2 s, 4 s ... up to 15 s each (never more than

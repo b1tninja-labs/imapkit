@@ -10,6 +10,7 @@
 //! asks, in one call that names the messages the session saw as `\Deleted` and that the store removes only if they
 //! still are.
 
+mod budget;
 mod config;
 mod fetch;
 mod guard;

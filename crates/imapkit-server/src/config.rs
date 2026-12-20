@@ -67,6 +67,9 @@ pub struct Settings {
     /// bound in force is the smaller of this and `max_message`, as a message that cannot be fetched whole is one
     /// that should not be kept.
     pub max_append: usize,
+    /// The most octets of literals that all connections hold at once. A literal that does not fit is refused with
+    /// `NO [LIMIT]` before any of it is read. Never less than a message and the names of its mailbox take.
+    pub max_literal_memory: usize,
 }
 
 /// A configuration that was not taken. No value of the file is quoted.
@@ -161,6 +164,7 @@ impl Settings {
     /// | `max-messages` | 1 to 200000 | 20000 |
     /// | `poll-interval` | seconds between looks at the store during `IDLE`, 1 to 3600 | 5 |
     /// | `max-message` | octets, 1024 to 1073741824: the largest message read into memory to be fetched or searched | 33554432 |
+    /// | `max-literal-memory` | octets, 4096 to 68719476736: the most octets of literals (an `APPEND` message, and the small literals of the other commands) that all connections hold at once; a literal that would go past it is refused with `NO [LIMIT]` before any octet of it is read, and the client may try again. Not less than `max-append` (or `max-message`, if smaller) and two small literals (16384 octets) together. A message being stored is held about one and a half times as long, so the memory is a little over this and not a multiple of it. Default: 268435456, or twice the bound of `APPEND` if that is more | 268435456 |
     /// | `max-append` | octets, 4096 to 268435456: the largest message `APPEND` takes (a literal over it is refused before it is sent; never more than `max-message`); each connection may hold up to twice this while a literal arrives | 33554432 |
     ///
     /// # Errors
@@ -197,6 +201,8 @@ impl Settings {
 /// The settings as far as they have been read.
 struct Draft {
     settings: Settings,
+    /// `max-literal-memory` was set: the default depends on `max-append`, and a value does not.
+    literal_memory_given: bool,
 }
 
 impl Default for Draft {
@@ -223,7 +229,9 @@ impl Default for Draft {
                 poll_interval: Duration::from_secs(5),
                 max_message: 32 << 20,
                 max_append: 32 << 20,
+                max_literal_memory: 256 << 20,
             },
+            literal_memory_given: false,
         }
     }
 }
@@ -254,6 +262,11 @@ impl Draft {
             "poll-interval" => s.poll_interval = Duration::from_secs(number(value, &(1..=3600))?),
             "max-message" => s.max_message = number(value, &(1024..=(1 << 30)))?,
             "max-append" => s.max_append = number(value, &(4096..=(1 << 28)))?,
+            "max-literal-memory" => {
+                s.max_literal_memory = usize::try_from(number(value, &(4096u64..=(1 << 36)))?)
+                    .map_err(|_| "a number out of range, or not a number")?;
+                self.literal_memory_given = true;
+            }
             _ => return Err("an unknown key"),
         }
         Ok(())
@@ -261,6 +274,14 @@ impl Draft {
 
     fn finish(self) -> Result<Settings, &'static str> {
         let mut settings = self.settings;
+        let bound = settings.append_bound();
+        if self.literal_memory_given {
+            if settings.max_literal_memory < bound.saturating_add(crate::session::SMALL_LITERALS) {
+                return Err("max-literal-memory is less than a message and its mailbox name take");
+            }
+        } else {
+            settings.max_literal_memory = settings.max_literal_memory.max(bound.saturating_mul(2));
+        }
         for (path, missing) in [
             (&settings.tls_certificate, "no tls-certificate"),
             (&settings.tls_key, "no tls-key"),

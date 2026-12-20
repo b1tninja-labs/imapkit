@@ -70,6 +70,14 @@ const CAPABILITIES: [&str; 6] = [
     "MOVE",
 ];
 
+/// The longest literal of any command but the message of an `APPEND`, and the most octets of such literals in one
+/// command: a mailbox name is at most 255 octets (about 1000 in modified UTF-7), a search text 1024, a password
+/// a few. RFC 7888 section 4 says an implementation can generally impose much lower limits for them than for `APPEND`.
+const COMMAND_LITERAL: usize = 8192;
+/// What a command other than `APPEND`'s message may hold in literals at most, twice over for the name of the mailbox
+/// that comes before a message.
+pub(crate) const SMALL_LITERALS: usize = 2 * COMMAND_LITERAL;
+
 /// The most octets of a literal that need no continuation, which `LITERAL-` promises (RFC 7888 section 4).
 const NON_SYNC_LITERAL: usize = 4096;
 
@@ -125,6 +133,7 @@ pub(crate) fn serve(
     let defaults = Limits::default();
     let limits = Limits {
         literal: bound,
+        command_literal: COMMAND_LITERAL.min(bound),
         total: bound.saturating_mul(2).max(defaults.line),
         non_sync_literal: NON_SYNC_LITERAL.min(bound),
         ..defaults
@@ -149,6 +158,8 @@ pub(crate) fn serve(
     } else {
         None
     };
+    let mut server = Server::new(transport, config, limits).map_err(io::Error::other)?;
+    server.set_literal_gate(shared.literals.clone());
     let now = Instant::now();
     Connection {
         shared,
@@ -156,7 +167,7 @@ pub(crate) fn serve(
         peer,
         stream,
         tls,
-        server: Server::new(transport, config, limits).map_err(io::Error::other)?,
+        server,
         account: None,
         selected: None,
         rev2: false,

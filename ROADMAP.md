@@ -10,7 +10,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 6 | 0 |
-| M5 | A server host: `imapkit-server` | 103 | 0 |
+| M5 | A server host: `imapkit-server` | 109 | 0 |
 
 ## Order across the mail family
 
@@ -241,6 +241,12 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). Every folder of 
 | [ok] | `imap.host.move-stopped`: a stop or the idle time ending a MOVE part way says what moved first (untagged OK [COPYUID], the EXPUNGEs), and then `* BYE`; the client is never left with a bare EOF. | RFC 9051 §6.4.8 | `crates/imapkit-server/tests/transfer.rs::a_stop_during_a_move_tells_the_client_what_moved_and_then_says_bye` |
 | [ok] | `imap.host.list-linear`: a LIST pattern is made once for the command (cost its length) and costs each folder no more than the length of its name, whatever the wildcards and runs; counted in steps and checked against the plain dynamic program on every short string. | RFC 9051 §6.3.9 | `crates/imapkit-server/src/pattern.rs::a_pattern_costs_its_length_and_a_name_costs_its_own_whatever_the_pattern` |
 | [ok] | `imap.host.list-budget`: each connection has a bucket of matcher steps (4 million, given back at 4 million a second); a LIST that overdraws it is answered late and the next command is not read until then, so a pipelining client is slowed to that rate. | AGENTS.md invariant 4 | `crates/imapkit-server/tests/folders.rs::a_pipelining_client_is_slowed_to_the_work_budget_of_its_connection` |
+| [ok] | `imap.host.literal-small`: a literal of a command other than the message of an APPEND is at most 8192 octets, all of them together too, and the larger one is refused with BAD before the continuation request; the message of an APPEND has the large limit. | RFC 7888 §4 | `crates/imapkit-server/tests/append.rs::a_literal_of_a_command_other_than_append_is_small` |
+| [ok] | `imap.host.literal-budget`: the octets of literals that all connections hold at once are bounded (`max-literal-memory`): a literal that does not fit is refused with NO [LIMIT] before any octet is read, and the octets come back when the command ends or the connection goes. | RFC 7888 §4; RFC 9051 §7.1 | `crates/imapkit-server/tests/append.rs::the_literals_held_by_all_connections_are_bounded_by_a_budget` |
+| [ok] | `imap.host.literal-budget-setting`: `max-literal-memory` defaults to 256 MiB (twice the APPEND bound if more) and is refused when a message and its mailbox name could not fit. | RFC 7888 §4 | `crates/imapkit-server/tests/server.rs::the_budget_of_literals_has_a_default_and_never_starves_a_message` |
+| [ok] | `imap.host.literal-budget-counter`: the shared counter never admits past its limit under concurrency, refuses an overflowing length and never goes below nothing. | RFC 7888 §4 | `crates/imapkit-server/src/budget.rs::many_threads_never_hold_more_than_the_limit` |
+| [ok] | `imap.server.command-literal`: `Limits::command_literal` bounds a literal of every command but an APPEND's message (the mailbox name of an APPEND included) and the octets of such literals in one command. | RFC 7888 §4 | `crates/imapkit/tests/server.rs::a_literal_of_a_command_other_than_append_has_the_small_limit` |
+| [ok] | `imap.server.literal-gate`: a `LiteralGate` is asked before the continuation request of a synchronizing literal; a refusal is `NO [LIMIT]` with nothing read, and what was admitted is given back at completion, at a refused command, at BYE and when the server is dropped. | RFC 9051 §4.3 | `crates/imapkit/tests/server.rs::a_gate_refuses_a_literal_before_the_continuation_and_gets_it_back` |
 
 ## Open owner decisions
 
@@ -278,3 +284,8 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). Every folder of 
   together at the cap, which a refusal would have prevented; that is the price and it is accepted. The same policy
   came with it: a repeat of a wrong password among the last 10 of its (address, account) pair is not counted, and
   `trusted-networks` are neither delayed nor counted.
+- **D9. A byte quota.** Not built here, and blocked on the store: `mxkit-host` has `max_messages` and `max_folders` and no
+  bound on bytes, so `APPEND` (up to `max-append` each) and `COPY` (which duplicates the data) can fill the disk the
+  delivery store shares with the MTA. A per-account byte limit has to be checked inside `append` and `copy_to` under the
+  account lock, which this crate cannot do from outside. Recommendation: add `max_bytes` to the store's `Limits`, answered
+  as `OVERQUOTA` (`QUOTA` is RFC 9208, not offered). Until then `max-messages` is the only bound on how much one account holds.

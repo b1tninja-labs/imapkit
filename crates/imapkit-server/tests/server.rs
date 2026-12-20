@@ -1435,3 +1435,33 @@ fn a_search_text_is_bounded() {
         start.elapsed()
     );
 }
+
+#[test]
+fn the_budget_of_literals_has_a_default_and_never_starves_a_message() {
+    let base = "tls-certificate c\ntls-key k\nusers u\nstore s\nstate t\n";
+    let memory =
+        |extra: &str| Settings::parse(&format!("{base}{extra}")).map(|s| s.max_literal_memory);
+    assert_eq!(memory(""), Ok(256 << 20));
+    // It follows a larger `max-append` (and `max-message`) when it is not set: room for two messages.
+    assert_eq!(
+        memory("max-append 268435456\nmax-message 1073741824\n"),
+        Ok(512 << 20)
+    );
+    assert_eq!(
+        memory("max-literal-memory 100000\nmax-append 4096\n"),
+        Ok(100_000)
+    );
+    // A budget that a message of the bound and its mailbox name could not fit in is refused, whatever the order.
+    for extra in [
+        "max-literal-memory 4096\n",
+        "max-append 8192\nmax-literal-memory 20000\n",
+        "max-literal-memory 20000\nmax-append 8192\n",
+    ] {
+        let error = Settings::parse(&format!("{base}{extra}")).unwrap_err();
+        assert_eq!(
+            error.reason, "max-literal-memory is less than a message and its mailbox name take",
+            "{extra}"
+        );
+    }
+    assert!(Settings::parse(&format!("{base}max-literal-memory 4095\n")).is_err());
+}

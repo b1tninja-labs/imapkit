@@ -810,3 +810,152 @@ fn a_mailbox_named_like_a_section_is_an_ordinary_argument() {
         ok(&mut server);
     }
 }
+
+/// A server whose limits are `limits`, past the sign-in, and nothing of its greeting waiting.
+fn limited(limits: Limits) -> Server {
+    let config = ServerConfig {
+        preauth: true,
+        ..ServerConfig::default()
+    };
+    let mut server = Server::new(Transport::Tls, config, limits).unwrap();
+    sent(&mut server);
+    server
+}
+
+/// RFC 7888 section 4: much lower limits on literals are generally possible for every command but `APPEND`. The
+/// message of an `APPEND` has the large limit, and the mailbox name of one, like every other literal, the small.
+#[test]
+fn a_literal_of_a_command_other_than_append_has_the_small_limit() {
+    let mut server = limited(Limits {
+        literal: 1000,
+        command_literal: 100,
+        total: 5000,
+        ..Limits::default()
+    });
+    for refused in [
+        "a LIST {101}",
+        "a SELECT {1000}",
+        // A mailbox name is a small literal even in an `APPEND`.
+        "a APPEND {101}",
+        // All the literals of a command together are as many octets as the limit.
+        "a RENAME {60}\r\n{60}",
+    ] {
+        let text = refused.replace(
+            "{60}\r\n{60}",
+            &format!("{{60}}\r\n{} {{60}}", "x".repeat(60)),
+        );
+        feed(&mut server, &format!("{text}\r\n"));
+        let answer = sent(&mut server);
+        assert!(
+            answer.ends_with("a BAD literal too large\r\n"),
+            "{refused}: {answer:?}"
+        );
+        assert_eq!(command(&mut server, "b NOOP\r\n").0, "NOOP");
+        ok(&mut server);
+        sent(&mut server);
+    }
+    // At the limit, a literal is taken.
+    assert_eq!(feed(&mut server, "a LIST {100}\r\n"), []);
+    assert_eq!(sent(&mut server), "+ Ready\r\n");
+    let events = feed(&mut server, &format!("{} *\r\n", "m".repeat(100)));
+    assert!(
+        matches!(&events[..], [ServerEvent::Command(_)]),
+        "{events:?}"
+    );
+    ok(&mut server);
+    sent(&mut server);
+    // The message of an APPEND is taken up to the large limit, whether or not the name of the mailbox is a literal.
+    for append in ["c APPEND x {1000}\r\n", "c APPEND x (\\Seen) {1000}\r\n"] {
+        assert_eq!(feed(&mut server, append), []);
+        assert_eq!(sent(&mut server), "+ Ready\r\n", "{append}");
+        let events = feed(&mut server, &format!("{}\r\n", "m".repeat(1000)));
+        assert!(
+            matches!(&events[..], [ServerEvent::Command(_)]),
+            "{events:?}"
+        );
+        ok(&mut server);
+        sent(&mut server);
+    }
+    assert_eq!(feed(&mut server, "d APPEND {3}\r\n"), []);
+    assert_eq!(sent(&mut server), "+ Ready\r\n");
+    assert_eq!(feed(&mut server, "box {1000}\r\n"), []);
+    assert_eq!(sent(&mut server), "+ Ready\r\n");
+    let events = feed(&mut server, &format!("{}\r\n", "m".repeat(1000)));
+    assert!(
+        matches!(&events[..], [ServerEvent::Command(_)]),
+        "{events:?}"
+    );
+}
+
+/// What a host holds for all its connections, here a number of octets.
+struct Budget {
+    held: std::sync::atomic::AtomicUsize,
+    cap: usize,
+}
+
+impl imapkit::LiteralGate for Budget {
+    fn admit(&self, len: usize) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        // One thread at a time in the test, so that a plain read and write are enough.
+        let held = self.held.load(SeqCst);
+        let fits = held + len <= self.cap;
+        if fits {
+            self.held.store(held + len, SeqCst);
+        }
+        fits
+    }
+
+    fn release(&self, len: usize) {
+        self.held
+            .fetch_sub(len, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn a_gate_refuses_a_literal_before_the_continuation_and_gets_it_back() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering::SeqCst;
+    let budget = Arc::new(Budget {
+        held: 0.into(),
+        cap: 100,
+    });
+    let gated = |budget: &Arc<Budget>| {
+        let mut server = limited(Limits::default());
+        server.set_literal_gate(budget.clone());
+        server
+    };
+    let (mut one, mut two) = (gated(&budget), gated(&budget));
+    assert_eq!(feed(&mut one, "a APPEND x {80}\r\n"), []);
+    assert_eq!(sent(&mut one), "+ Ready\r\n");
+    assert_eq!(budget.held.load(SeqCst), 80);
+    // The second finds the budget spent: NO [LIMIT] where the continuation would be, nothing is read, and the
+    // connection goes on with its next command.
+    assert_eq!(feed(&mut two, "b APPEND x {80}\r\n"), []);
+    let answer = sent(&mut two);
+    assert!(answer.starts_with("b NO [LIMIT] "), "{answer:?}");
+    assert_eq!(budget.held.load(SeqCst), 80);
+    assert_eq!(command(&mut two, "c NOOP\r\n").0, "NOOP");
+    ok(&mut two);
+    sent(&mut two);
+    // The first reads its literal; the octets stay held while the application has the command.
+    let events = feed(&mut one, &format!("{}\r\n", "m".repeat(80)));
+    assert!(matches!(&events[..], [ServerEvent::Command(_)]));
+    assert_eq!(budget.held.load(SeqCst), 80);
+    ok(&mut one);
+    assert_eq!(budget.held.load(SeqCst), 0);
+    // And now the second may.
+    assert_eq!(feed(&mut two, "d APPEND x {80}\r\n"), []);
+    assert_eq!(sent(&mut two), "+ Ready\r\n");
+    // A command that is refused after its literal gives them back, and so does a session that is dropped.
+    feed(&mut two, &format!("{} )\r\n", "m".repeat(80)));
+    assert!(sent(&mut two).ends_with("d BAD syntax error\r\n"));
+    assert_eq!(budget.held.load(SeqCst), 0);
+    assert_eq!(feed(&mut one, "e APPEND x {50}\r\n"), []);
+    assert_eq!(budget.held.load(SeqCst), 50);
+    drop(one);
+    assert_eq!(budget.held.load(SeqCst), 0);
+    // A BYE ends what was held, too.
+    assert_eq!(feed(&mut two, "f APPEND x {50}\r\n"), []);
+    two.bye("going").unwrap();
+    assert_eq!(budget.held.load(SeqCst), 0);
+}
