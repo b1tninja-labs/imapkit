@@ -13,8 +13,8 @@ use crate::mailbox::valid_date_time;
 use crate::sets;
 
 use super::{
-    Account, Code, Connection, Data, Entry, FlagArg, Flags, HashSet, MessageId, Next, Status,
-    StoreError, Value, code, io, log, parse_flag,
+    Account, Code, Connection, Data, Entry, Expiry, FlagArg, Flags, HashSet, MessageId, Next,
+    Status, StoreError, Value, code, io, log, parse_flag,
 };
 
 /// What became of a message that was moved.
@@ -261,9 +261,12 @@ impl Connection<'_> {
         let mut interrupted = None;
         for &(index, entry) in wanted {
             // Not told yet: what was moved is said first, and the `BYE` after it.
-            if let Some(text) = self.stopping() {
-                interrupted = Some(text);
-                break;
+            match self.stopping() {
+                Expiry::No => {}
+                stop => {
+                    interrupted = Some(stop);
+                    break;
+                }
             }
             let result = if same {
                 self.move_within(account, dest, &entry)
@@ -317,9 +320,9 @@ impl Connection<'_> {
         }
         let gone: HashSet<MessageId> = moved.iter().map(|(_, entry, _)| entry.id).collect();
         self.drop_entries(&gone, false)?;
-        if let Some(text) = interrupted {
+        if let Some(stop) = interrupted {
             // The client knows what moved, and why the link ends.
-            return Ok(self.say_bye(text));
+            return Ok(self.say_bye(stop));
         }
         if same && self.sync()? == Next::Close {
             return Ok(Next::Close);

@@ -23,6 +23,7 @@ use crate::host::Shared;
 use crate::log;
 use crate::mail;
 use crate::mailbox::{Changes, Entry, FlagArg, Selected, flag_names, parse_flag, reconcile};
+use crate::pattern::Work;
 use crate::search::{self, Lazy, SearchError, Target};
 use crate::sets::{self, Set};
 use crate::tls;
@@ -46,6 +47,7 @@ enum Next {
 }
 
 /// Why a connection is to end for want of time.
+#[derive(Clone, Copy)]
 enum Expiry {
     No,
     /// Before a client could be told anything.
@@ -100,6 +102,8 @@ struct Connection<'a> {
     heard: Instant,
     /// When the store was last looked at for an `IDLE` client.
     polled: Instant,
+    /// What the connection may still ask of the matcher before its answers are made to wait.
+    work: Work,
 }
 
 /// One connection, from greeting to close.
@@ -165,6 +169,7 @@ pub(crate) fn serve(
         handshake_began: now,
         heard: now,
         polled: now,
+        work: Work::new(now),
     }
     .run()
 }
@@ -408,23 +413,19 @@ impl Connection<'_> {
     }
 
     /// Whether a long command is to stop now, without telling the client: the server is stopping, or the idle or
-    /// sign-in time ran out while the command was at work. `Some(Some(text))` is a stop with the `BYE` text to send,
-    /// `Some(None)` a stop in silence. A command that has done part of its work says what it did, and then calls
-    /// [`say_bye`](Self::say_bye): the `BYE` ends the answers, so it comes last.
-    fn stopping(&self) -> Option<Option<&'static str>> {
+    /// sign-in time ran out while the command was at work. A command that has done part of its work says what it
+    /// did, and then calls [`say_bye`](Self::say_bye): the `BYE` ends the answers, so it comes last.
+    fn stopping(&self) -> Expiry {
         if self.shared.stop.load(Ordering::SeqCst) {
-            return Some(Some("server shutting down"));
+            return Expiry::Bye("server shutting down");
         }
-        match self.expired() {
-            Expiry::No => None,
-            Expiry::Silent => Some(None),
-            Expiry::Bye(text) => Some(Some(text)),
-        }
+        self.expired()
     }
 
-    /// The `BYE` of a stop found by [`stopping`](Self::stopping), and the order to close.
-    fn say_bye(&mut self, text: Option<&'static str>) -> Next {
-        if let Some(text) = text {
+    /// The `BYE` of a stop found by [`stopping`](Self::stopping) (none when the client could not be told anything),
+    /// and the order to close.
+    fn say_bye(&mut self, stop: Expiry) -> Next {
+        if let Expiry::Bye(text) = stop {
             let _ = self.server.bye(text);
         }
         Next::Close
@@ -434,8 +435,10 @@ impl Connection<'_> {
     /// `Some` says to close. Nothing a command has not finished is kept: `EXPUNGE` removes in one step after its
     /// last check.
     fn interrupted(&mut self) -> Option<Next> {
-        let text = self.stopping()?;
-        Some(self.say_bye(text))
+        match self.stopping() {
+            Expiry::No => None,
+            stop => Some(self.say_bye(stop)),
+        }
     }
 
     fn done(&mut self, status: Status, code: Option<Code>, text: &str) -> io::Result<Next> {
@@ -670,6 +673,16 @@ impl Connection<'_> {
             }
             std::thread::sleep(left.min(TICK));
         }
+    }
+
+    /// Charge `steps` of work to the connection, and wait as long as that costs when the bucket is empty. `Some`
+    /// when the connection is to close instead: the stop, the sign-in time or the idle time ended the wait.
+    fn pay(&mut self, steps: u64) -> Option<Next> {
+        let wait = self.work.charge(steps, Instant::now());
+        if wait.is_zero() {
+            return None;
+        }
+        self.pause(wait).map(|over| self.say_bye(over))
     }
 
     fn sign_in(&mut self, name: &str, password: &[u8], authzid: Option<&str>) -> io::Result<Next> {

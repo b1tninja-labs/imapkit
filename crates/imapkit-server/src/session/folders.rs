@@ -10,37 +10,16 @@ use mxkit_host::Folder;
 
 use imapkit::{MailboxStatus, Namespace, Namespaces};
 
+use crate::pattern::Pattern;
+
 use super::{Connection, Data, Flags, MailboxList, Next, Status, StoreError, Value, io};
 
-/// The longest pattern of a `LIST` that is matched. A pattern is matched against every folder, a step for each
-/// octet of it and each octet of the name; one longer than this is silently ignored (RFC 9051 section 6.3.9: a
-/// pattern the server does not accept gives no responses and an `OK`).
+/// The longest pattern of a `LIST` that is matched. A pattern is made once for the command and costs its length,
+/// and each folder costs the length of its name (see [`Pattern`]); one longer than this is silently ignored (RFC 9051
+/// section 6.3.9: a pattern the server does not accept gives no responses and an `OK`).
 const MAX_PATTERN: usize = 512;
-
-/// Whether `pattern` matches `name`: `*` and `%` match any run of octets, `%` too as there is no delimiter. Octets
-/// are compared exactly, except that `INBOX` is `INBOX` in any case (`fold`).
-fn wildcard(pattern: &[u8], name: &[u8], fold: bool) -> bool {
-    let mut reach = vec![false; name.len() + 1];
-    reach[0] = true;
-    for &c in pattern {
-        let mut next = vec![false; name.len() + 1];
-        for from in (0..=name.len()).filter(|&j| reach[j]) {
-            if matches!(c, b'*' | b'%') {
-                next[from..].fill(true);
-            } else if name.get(from).is_some_and(|&n| {
-                if fold {
-                    n.eq_ignore_ascii_case(&c)
-                } else {
-                    n == c
-                }
-            }) {
-                next[from + 1] = true;
-            }
-        }
-        reach = next;
-    }
-    reach[name.len()]
-}
+/// What a `LIST` costs before any folder is looked at, in steps of [`Work`]: the store is asked for the folders.
+const LIST_BASE: u64 = 2_000;
 
 impl Connection<'_> {
     /// The folder an argument names. `Err` holds the answer that was sent for a name that is no folder's: `BAD` for
@@ -126,17 +105,23 @@ impl Connection<'_> {
             Ok(folders) => folders,
             Err(e) => return self.failed(e),
         };
+        let pattern = Pattern::new(full.as_bytes());
+        let mut steps = LIST_BASE + pattern.built;
         for folder in folders {
             if let Some(next) = self.interrupted() {
                 return Ok(next);
             }
             let fold = folder == Folder::inbox();
-            if !wildcard(full.as_bytes(), folder.name().as_bytes(), fold) {
+            if !pattern.matches(folder.name().as_bytes(), fold, &mut steps) {
                 continue;
             }
             if let Some(entry) = self.list_entry(&folder) {
                 self.say(&word(entry))?;
             }
+        }
+        // The answer waits for the bucket, and with it the next command of a client that pipelines.
+        if let Some(next) = self.pay(steps) {
+            return Ok(next);
         }
         self.ok("completed")
     }
@@ -285,7 +270,7 @@ impl Connection<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::wildcard;
+    use crate::pattern::Pattern;
 
     #[test]
     fn list_patterns_match_names_and_inbox_in_any_case() {
@@ -312,7 +297,7 @@ mod tests {
             ("**", "", false, true),
         ] {
             assert_eq!(
-                wildcard(pattern.as_bytes(), name.as_bytes(), fold),
+                Pattern::new(pattern.as_bytes()).matches(name.as_bytes(), fold, &mut 0),
                 matches,
                 "{pattern} on {name}"
             );

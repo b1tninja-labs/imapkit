@@ -18,6 +18,7 @@ mod log;
 mod mail;
 mod mailbox;
 mod network;
+mod pattern;
 mod search;
 mod session;
 mod sets;

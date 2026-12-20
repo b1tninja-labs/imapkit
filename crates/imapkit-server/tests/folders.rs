@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use common::{Running, Scratch, Spy, alice, mail, put, serving, validity, wait_for_bye};
@@ -381,4 +382,36 @@ fn another_session_sees_what_one_does_to_a_folder_at_its_next_command() {
     // A folder made by another session is listed at once.
     b.ok("CREATE Later");
     assert!(names(&a.ok("LIST \"\" \"*\"")).contains(&"Later".to_owned()));
+}
+
+#[test]
+fn a_pipelining_client_is_slowed_to_the_work_budget_of_its_connection() {
+    let scratch = Scratch::new();
+    let (server, store) = serving(&scratch, "");
+    // 90 names of 255 octets that a pattern of 254 runs and a letter that is not there goes through to the end.
+    for i in 0..90 {
+        make(&store, &format!("{}{i:03}", "a".repeat(252)));
+    }
+    let mut pattern = String::from("*");
+    for _ in 0..254 {
+        pattern.push_str("a*");
+    }
+    pattern.push_str("b*");
+    assert!(pattern.len() <= 512);
+    let mut peer = server.signed_in();
+    // 200 commands in one write. Each costs about 90 names of 500 steps: about nine million steps in all, of which
+    // the bucket holds four million at the start and gives back four million a second. No answer is cut short.
+    let mut wire = String::new();
+    for i in 0..200 {
+        writeln!(wire, "p{i} LIST \"\" \"{pattern}\"\r").unwrap();
+    }
+    let began = std::time::Instant::now();
+    peer.write(wire.as_bytes());
+    let last = peer.until("p199");
+    assert!(last.contains("p199 OK"), "{last}");
+    assert!(
+        began.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        began.elapsed()
+    );
 }

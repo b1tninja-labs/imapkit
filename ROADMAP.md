@@ -10,7 +10,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 6 | 0 |
-| M5 | A server host: `imapkit-server` | 101 | 0 |
+| M5 | A server host: `imapkit-server` | 103 | 0 |
 
 ## Order across the mail family
 
@@ -239,6 +239,8 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). Every folder of 
 | [ok] | `imap.host.plain-debug`: the names of an AUTHENTICATE PLAIN message are not in Debug output. | AGENTS.md invariant 7 | `crates/imapkit-server/src/session.rs::a_plain_sign_in_prints_no_name` |
 | [ok] | `imap.server.send-owned`: Server::send_owned writes what send writes, keeps its rules and does not copy the data first. | RFC 9051 §7.5.1 | `crates/imapkit/tests/server.rs::send_owned_writes_what_send_writes_and_keeps_its_rules` |
 | [ok] | `imap.host.move-stopped`: a stop or the idle time ending a MOVE part way says what moved first (untagged OK [COPYUID], the EXPUNGEs), and then `* BYE`; the client is never left with a bare EOF. | RFC 9051 §6.4.8 | `crates/imapkit-server/tests/transfer.rs::a_stop_during_a_move_tells_the_client_what_moved_and_then_says_bye` |
+| [ok] | `imap.host.list-linear`: a LIST pattern is made once for the command (cost its length) and costs each folder no more than the length of its name, whatever the wildcards and runs; counted in steps and checked against the plain dynamic program on every short string. | RFC 9051 §6.3.9 | `crates/imapkit-server/src/pattern.rs::a_pattern_costs_its_length_and_a_name_costs_its_own_whatever_the_pattern` |
+| [ok] | `imap.host.list-budget`: each connection has a bucket of matcher steps (4 million, given back at 4 million a second); a LIST that overdraws it is answered late and the next command is not read until then, so a pipelining client is slowed to that rate. | AGENTS.md invariant 4 | `crates/imapkit-server/tests/folders.rs::a_pipelining_client_is_slowed_to_the_work_budget_of_its_connection` |
 
 ## Open owner decisions
 
