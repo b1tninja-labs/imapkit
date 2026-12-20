@@ -27,7 +27,8 @@ client handles both (RFC 9051 appendices A and E):
 | 4422 | SASL | Proposed Standard | obsoletes 2222 | none | sections 3, 3.1, 3.6, 3.7 and appendix A: names, success data, security layers; the mechanisms live in `mxkit-sasl` | M2 |
 | 8314 | Cleartext considered obsolete | Proposed Standard | updated by 8997 | 0 verified, 1 on file | implicit TLS on the imaps port; section 3.2 read | M1 |
 | 7817 | TLS server identity for email | Proposed Standard | - | none; text not read | the I/O driver's certificate check | driver |
-| 5530 | Response codes | Proposed Standard | - | 1 verified (6675, registry only) | codes, already listed in RFC 9051 section 7.1 | M1 |
+| 5530 | Response codes | Proposed Standard | - | 1 verified (6675, registry only) | codes, already listed in RFC 9051 section 7.1; section 3 `EXPUNGEISSUED` read for `imapkit-server` | M1 |
+| 2180 | IMAP4 multi-accessed mailbox practice | Informational | - | none | section 4 (expunged messages: `FETCH`, `STORE`, `SEARCH`, `COPY`) read for `imapkit-server`; the strategies it allows, not requires | M4 |
 | 2971 | ID | Proposed Standard | - | none | `imap.ext.id`; sections 3 and 4 read | M3 |
 | 2177 | IDLE | Proposed Standard | - | none; text not read | `imap.ext.idle`; section 3 read, and 9051 section 6.3.13 | M3 |
 | 2342 | NAMESPACE | Proposed Standard | updated by 4466 | 1 verified (8033, editorial) | `imap.ext.namespace`; sections 5 and 6 read | M3 |
@@ -71,6 +72,8 @@ Read with the primarysource tools, 2026-12-19, for `imapkit-server`:
 | 6.4.8 `MOVE` | May stop part way: what moved is told (`COPYUID` before the `EXPUNGE`s), and the command ends `NO`. A move into the selected folder is a copy at the end and the original removed. |
 | 7.1 codes | `ALREADYEXISTS`, `CANNOT`, `INUSE`, `LIMIT`, `NONEXISTENT`, `OVERQUOTA`, `SERVERBUG`, `TRYCREATE`, `UNAVAILABLE`, `APPENDUID`, `COPYUID`, `CLOSED`. RFC 9051 has no `TOOBIG`: an over-size message is `LIMIT`. |
 | 7.5.1 `EXPUNGE` | Numbers are those at the moment of each removal; none is sent during `FETCH`, `STORE` or `SEARCH`. |
+| 6.4.5 `FETCH`, 6.4.6 `STORE` (read; neither says what to answer for a message another session removed) | The session's view may be old, so every call of the store that names a message names the selected folder too (`open_in`, `update_flags_in`, `update_flags_many_in`, `copy_to_from`, `move_to_from`); the store answers `NoSuchMessage` under its lock for one that is elsewhere. A message that is gone is left out, the others are done, and the command ends `NO [EXPUNGEISSUED]` (RFC 2180 sections 4.1.2 and 4.2.3), `OK [EXPUNGEISSUED]` for a `SEARCH` and for a silent `STORE` that changed something (RFC 5530 section 3 gives the code an `OK` after a `SEARCH`; RFC 2180 section 4.2.1). `EXPUNGE` is sent first for `UID FETCH`, `UID STORE`, `UID SEARCH`, `COPY` and `MOVE` and their `UID` forms, never for `FETCH`, `STORE` and `SEARCH`, which leave the message in the session's view until the next `NOOP`. `FETCH` of items the session holds (`FLAGS`, `UID`, `RFC822.SIZE`) reads nothing and so answers from the view, as the ghosted messages of RFC 2180 section 4.1.1. |
+| 6.4.7 `COPY`, 6.4.8 `MOVE`, with a message gone | When nothing could be copied or moved the answer is `NO [EXPUNGEISSUED]` after the `EXPUNGE`s (RFC 2180 section 4.4.1); when some was, the answer is `OK` with `COPYUID` for those, after the `EXPUNGE`s (section 4.4.2; RFC 9051 section 6.4.8 paragraph 13). A folder that is gone is `BYE`; a destination that is gone is `TRYCREATE`. |
 
 RFC 4315 (`APPENDUID`, `COPYUID`, `UID EXPUNGE`), RFC 6851 (`MOVE`) and RFC 7888 (`LITERAL-`, advertised only when
 the bound on a message is at least 4096 octets) are as in the spine. Not offered: `LITERAL+`, `BINARY`, `CHILDREN`,

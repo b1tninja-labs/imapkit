@@ -2,6 +2,7 @@
 //!
 //! Nothing a client sends is logged: a password is often typed where a name belongs.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -14,7 +15,7 @@ use imapkit::{
     Status, Transport, Value, decode_mailbox_name, encode_mailbox_name,
 };
 use mxkit_core::base64;
-use mxkit_host::{Account, Flags, MessageId, StoreError, Verdict};
+use mxkit_host::{Account, Flags, Folder, MessageId, StoreError, Verdict};
 
 use crate::budget::LiteralClock;
 use crate::config::is_loopback;
@@ -251,12 +252,40 @@ fn code(name: &str) -> Code {
     }
 }
 
-/// A message read whole, or `None` when it is gone or too long.
-fn read_message(shared: &Shared, account: &Account, entry: &Entry) -> Option<Vec<u8>> {
+/// What a `SEARCH` met in the store while it read messages for the keys that look at their content.
+#[derive(Default)]
+struct Met {
+    /// A message of the session's view was no longer in the folder.
+    gone: Cell<bool>,
+    /// The first error that ends the command: the store has no folder-scoped read, or the folder is gone.
+    stopped: Cell<Option<StoreError>>,
+}
+
+/// A message of `folder` read whole, or `None` when it is gone from it or too long. The store is asked for the message
+/// *in that folder*: the session's view may be old, and an identifier that has since moved to another folder is not
+/// this folder's message to read.
+fn read_message(
+    shared: &Shared,
+    account: &Account,
+    folder: &Folder,
+    entry: &Entry,
+    met: &Met,
+) -> Option<Vec<u8>> {
     if entry.size > shared.settings.max_message {
         return None;
     }
-    let reader = shared.store.open(account, entry.id).ok()?;
+    let reader = match shared.store.open_in(account, folder, entry.id) {
+        Ok(reader) => reader,
+        Err(StoreError::NoSuchMessage) => {
+            met.gone.set(true);
+            return None;
+        }
+        Err(e @ (StoreError::NotSupported | StoreError::NoSuchFolder)) => {
+            met.stopped.set(met.stopped.get().or(Some(e)));
+            return None;
+        }
+        Err(_) => return None,
+    };
     mail::read_all(reader, shared.settings.max_message, entry.size)
         .ok()
         .flatten()
@@ -530,6 +559,24 @@ impl Connection<'_> {
                 self.no("UNAVAILABLE", "cannot read the mailbox now")
             }
         }
+    }
+
+    /// [`failed`](Self::failed) for a call that was about the selected folder: a store that says the folder is not
+    /// there says that the one this session holds is gone, which is `BYE` and not `NONEXISTENT` (that is the answer
+    /// for a name the client gave).
+    fn failed_selected(&mut self, error: StoreError) -> io::Result<Next> {
+        match error {
+            StoreError::NoSuchFolder => Ok(self.gone()),
+            other => self.failed(other),
+        }
+    }
+
+    /// The end of a command that skipped messages another session had taken out of the folder since the client last
+    /// heard (RFC 2180 section 4: the tagged answer is `NO`, or `OK` for a command that did what it could, and the
+    /// code `EXPUNGEISSUED` of RFC 5530 section 3 tells the client to `NOOP`). The `EXPUNGE`s themselves go out
+    /// only for commands that may carry them, which is [`sync`](Self::sync)'s to do before this is said.
+    fn expunge_issued(&mut self, status: Status, text: &str) -> io::Result<Next> {
+        self.done(status, Some(code("EXPUNGEISSUED")), text)
     }
 
     fn who(&self) -> io::Result<Account> {
@@ -1143,7 +1190,10 @@ impl Connection<'_> {
         let read_only = self.selected.as_ref().is_none_or(|s| s.read_only);
         let marks = !read_only && items.iter().any(Item::marks_seen);
         let (shared, account) = (self.shared, self.who()?);
+        let folder = self.selected_folder()?;
         let mut withheld: Option<&str> = None;
+        // Messages of the view that are no longer in the folder.
+        let mut gone = 0usize;
         for index in indices {
             if let Some(next) = self.interrupted() {
                 return Ok(next);
@@ -1157,11 +1207,14 @@ impl Connection<'_> {
                 continue;
             };
             let (content, too_large) = if needs_content {
-                match self.content_of(&account, &entry) {
+                match self.content_of(&account, &folder, &entry) {
                     Ok(read) => read,
-                    // Removed by another session since the client last heard.
-                    Err(StoreError::NoSuchMessage) => continue,
-                    Err(e) => return self.failed(e),
+                    // Removed, or moved to another folder, by another session since the client last heard.
+                    Err(StoreError::NoSuchMessage) => {
+                        gone += 1;
+                        continue;
+                    }
+                    Err(e) => return self.failed_selected(e),
                 }
             } else {
                 (None, false)
@@ -1180,23 +1233,16 @@ impl Connection<'_> {
             let mut flags = entry.flags;
             let mut changed = false;
             if marks && whole && !flags.contains(Flags::SEEN) {
-                match shared
-                    .store
-                    .update_flags(&account, entry.id, Flags::SEEN, Flags::NONE)
-                {
+                match self.mark_seen(&account, &folder, index, &entry) {
                     Ok(now) => {
                         flags = now;
                         changed = true;
-                        if let Some(e) = self
-                            .selected
-                            .as_mut()
-                            .and_then(|s| s.entries.get_mut(index))
-                        {
-                            e.flags = now;
-                        }
                     }
-                    Err(StoreError::NoSuchMessage) => continue,
-                    Err(e) => return self.failed(e),
+                    Err(StoreError::NoSuchMessage) => {
+                        gone += 1;
+                        continue;
+                    }
+                    Err(e) => return self.failed_selected(e),
                 }
             }
             // The flags changed by this fetch are part of its answer (RFC 9051 section 6.4.5, `BODY[<section>]`).
@@ -1220,10 +1266,54 @@ impl Connection<'_> {
             // A large answer goes out as it is made.
             self.flush()?;
         }
-        match withheld {
-            Some(name) => self.no(name, "some messages could not be sent whole"),
-            None => self.ok("FETCH completed"),
+        self.fetch_end(withheld, gone, by_uid)
+    }
+
+    /// The end of a `FETCH`: what was left out, and why. `EXPUNGE` is not sent during `FETCH` (RFC 9051 section
+    /// 7.5.1) and is allowed during `UID FETCH`, whose answer then says what the client has to know at once.
+    fn fetch_end(&mut self, withheld: Option<&str>, gone: usize, by_uid: bool) -> io::Result<Next> {
+        if gone > 0 && by_uid && self.sync()? == Next::Close {
+            return Ok(Next::Close);
         }
+        match (withheld, gone) {
+            (Some(name), _) => self.no(name, "some messages could not be sent whole"),
+            (None, 0) => self.ok("FETCH completed"),
+            (None, _) => self.expunge_issued(Status::No, "some messages no longer exist"),
+        }
+    }
+
+    /// Set `\Seen` on the message at `index` of the selected folder, if it is still in `folder`, and remember what
+    /// the store says it has then.
+    fn mark_seen(
+        &mut self,
+        account: &Account,
+        folder: &Folder,
+        index: usize,
+        entry: &Entry,
+    ) -> Result<Flags, StoreError> {
+        let now = self.shared.store.update_flags_in(
+            account,
+            folder,
+            entry.id,
+            Flags::SEEN,
+            Flags::NONE,
+        )?;
+        if let Some(e) = self
+            .selected
+            .as_mut()
+            .and_then(|s| s.entries.get_mut(index))
+        {
+            e.flags = now;
+        }
+        Ok(now)
+    }
+
+    /// The folder the session has selected.
+    fn selected_folder(&self) -> io::Result<Folder> {
+        self.selected
+            .as_ref()
+            .map(|s| s.folder.clone())
+            .ok_or_else(|| io::Error::other("a command that needs a mailbox came before SELECT"))
     }
 
     /// The message of `entry` read whole, and whether it was too large to be (above `max-message`, by what the store
@@ -1231,13 +1321,14 @@ impl Connection<'_> {
     fn content_of(
         &self,
         account: &Account,
+        folder: &Folder,
         entry: &Entry,
     ) -> Result<(Option<Vec<u8>>, bool), StoreError> {
         let max = self.shared.settings.max_message;
         if entry.size > max {
             return Ok((None, true));
         }
-        let reader = self.shared.store.open(account, entry.id)?;
+        let reader = self.shared.store.open_in(account, folder, entry.id)?;
         Ok(match mail::read_all(reader, max, entry.size)? {
             Some(data) => (Some(data), false),
             None => (None, true),
@@ -1285,13 +1376,17 @@ impl Connection<'_> {
             _ => (Flags::NONE, wanted),
         };
         let account = self.who()?;
+        // How many of the messages named were no longer in the folder, and how many were changed.
+        let (mut absent, mut stored) = (0usize, 0usize);
         // A chunk at a time, with a look at the clock and the stop flag between chunks. Each chunk is one batch call
         // of the store, so that a store that saves its state for every change saves it once for a chunk.
         for chunk in indices.chunks(STORE_CHUNK) {
             if let Some(next) = self.interrupted() {
                 return Ok(next);
             }
-            let (changed, failure) = self.change_flags(&account, chunk, add, remove);
+            let (changed, missing, failure) = self.change_flags(&account, chunk, add, remove);
+            absent += missing;
+            stored += changed.len();
             for (index, entry, flags) in changed {
                 if !silent || by_uid {
                     let mut items = Vec::new();
@@ -1308,16 +1403,27 @@ impl Connection<'_> {
                 }
             }
             if let Some(e) = failure {
-                return self.failed(e);
+                return self.failed_selected(e);
             }
         }
-        self.ok("STORE completed")
+        // `EXPUNGE` is not sent during `STORE` (RFC 9051 section 7.5.1) and is allowed during `UID STORE`.
+        if absent > 0 && by_uid && self.sync()? == Next::Close {
+            return Ok(Next::Close);
+        }
+        match (absent, silent && stored > 0) {
+            (0, _) => self.ok("STORE completed"),
+            // RFC 2180 section 4.2.1: a silent store that did what it could is `OK`.
+            (_, true) => self.expunge_issued(Status::Ok, "STORE completed"),
+            (_, false) => self.expunge_issued(Status::No, "some messages no longer exist"),
+        }
     }
 
     /// Set and clear flags of the messages at `indices` of the selected mailbox, and say what each has then, in
-    /// order. A message another session removed is left out. All of them are one call of
-    /// [`update_flags_many`](mxkit_host::MailStore::update_flags_many), which a store with a cost for each change
-    /// takes once. This is the only call of the store that changes flags for `STORE`.
+    /// order. A message that is no longer in the folder (another session removed or moved it) is left out and
+    /// counted. All of them are one call of
+    /// [`update_flags_many_in`](mxkit_host::MailStore::update_flags_many_in), which checks under the store's lock
+    /// that each message is still in the folder, and which a store with a cost for each change takes once. This is
+    /// the only call of the store that changes flags for `STORE`.
     ///
     /// What was changed comes back with the error that stopped the rest, if one did: a message the store changed
     /// is the client's to be told of.
@@ -1327,7 +1433,10 @@ impl Connection<'_> {
         indices: &[usize],
         add: Flags,
         remove: Flags,
-    ) -> (Vec<(usize, Entry, Flags)>, Option<StoreError>) {
+    ) -> (Vec<(usize, Entry, Flags)>, usize, Option<StoreError>) {
+        let Some(folder) = self.selected.as_ref().map(|s| s.folder.clone()) else {
+            return (Vec::new(), 0, Some(StoreError::NoSuchFolder));
+        };
         let wanted: Vec<(usize, Entry)> = indices
             .iter()
             .filter_map(|&index| {
@@ -1339,15 +1448,19 @@ impl Connection<'_> {
             .iter()
             .map(|(_, entry)| (entry.id, add, remove))
             .collect();
-        let answers = match self.shared.store.update_flags_many(account, &batch) {
+        let answers = match self
+            .shared
+            .store
+            .update_flags_many_in(account, &folder, &batch)
+        {
             Ok(answers) if answers.len() == batch.len() => answers,
             // A store that answers for fewer or more than it was asked about is not to be believed.
-            Ok(_) => return (Vec::new(), Some(StoreError::CorruptState)),
+            Ok(_) => return (Vec::new(), 0, Some(StoreError::CorruptState)),
             // Then none of it is to be taken as done.
-            Err(e) => return (Vec::new(), Some(e)),
+            Err(e) => return (Vec::new(), 0, Some(e)),
         };
         let mut changed = Vec::with_capacity(wanted.len());
-        let mut failure = None;
+        let (mut gone, mut failure) = (0, None);
         for ((index, entry), answer) in wanted.into_iter().zip(answers) {
             match answer {
                 Ok(flags) => {
@@ -1360,11 +1473,11 @@ impl Connection<'_> {
                     }
                     changed.push((index, entry, flags));
                 }
-                Err(StoreError::NoSuchMessage) => {}
+                Err(StoreError::NoSuchMessage) => gone += 1,
                 Err(e) => failure = failure.or(Some(e)),
             }
         }
-        (changed, failure)
+        (changed, gone, failure)
     }
 
     fn search(&mut self, tag: &str, args: &[Value], by_uid: bool) -> io::Result<Next> {
@@ -1415,6 +1528,8 @@ impl Connection<'_> {
         let (shared, account) = (self.shared, self.who()?);
         let count = u32::try_from(selected.entries.len()).unwrap_or(u32::MAX);
         let star_uid = selected.star_uid();
+        let folder = selected.folder.clone();
+        let met = Met::default();
         let mut ids = Vec::new();
         // The list is copied so that the checks of `interrupted` can borrow the connection between messages.
         let entries = selected.entries.clone();
@@ -1423,7 +1538,7 @@ impl Connection<'_> {
                 return Ok(next);
             }
             let number = u32::try_from(index + 1).unwrap_or(u32::MAX);
-            let content = Lazy::new(|| read_message(shared, &account, entry));
+            let content = Lazy::new(|| read_message(shared, &account, &folder, entry, &met));
             let target = Target {
                 number,
                 entry,
@@ -1434,6 +1549,12 @@ impl Connection<'_> {
             if query.matches(&target) {
                 ids.push(if by_uid { entry.uid } else { number });
             }
+        }
+        // A store that cannot read what a key asks for, or has lost the folder, has not searched.
+        match met.stopped.get() {
+            Some(StoreError::NoSuchFolder) => return Ok(self.gone()),
+            Some(e) => return self.failed(e),
+            None => {}
         }
         // rev1 answers with `SEARCH`, and rev2, once enabled, always with `ESEARCH` (RFC 9051 section 6.4.4).
         if returns.is_none() && !self.rev2 {
@@ -1450,6 +1571,14 @@ impl Connection<'_> {
                 ..Esearch::default()
             };
             self.say(&Data::Esearch(esearch))?;
+        }
+        if met.gone.get() {
+            // RFC 5530 section 3 gives this code to an `OK` that follows a `SEARCH` result. `EXPUNGE` may follow
+            // `UID SEARCH` and not `SEARCH` (RFC 9051 section 7.5.1).
+            if by_uid && self.sync()? == Next::Close {
+                return Ok(Next::Close);
+            }
+            return self.expunge_issued(Status::Ok, "SEARCH completed");
         }
         self.ok("SEARCH completed")
     }

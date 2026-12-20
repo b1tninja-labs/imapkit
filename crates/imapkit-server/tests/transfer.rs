@@ -552,6 +552,14 @@ impl MailStore for NoExpunge {
     ) -> Result<Flags, StoreError> {
         self.0.update_flags(a, id, add, remove)
     }
+    fn update_flags_many_in(
+        &self,
+        a: &mxkit_host::Account,
+        f: &Folder,
+        changes: &[(mxkit_host::MessageId, Flags, Flags)],
+    ) -> Result<Vec<Result<Flags, StoreError>>, StoreError> {
+        self.0.update_flags_many_in(a, f, changes)
+    }
     fn move_to(
         &self,
         a: &mxkit_host::Account,

@@ -461,6 +461,11 @@ pub struct Spy {
     pub on_copy: Mutex<Option<Counter>>,
     /// Run at each call of `move_to`, with the number of the call, before the move is made.
     pub on_move: Mutex<Option<Counter>>,
+    /// Calls of the folder-scoped `open_in`, `update_flags(_many)_in`, `move_to_from` and `copy_to_from`, and of the
+    /// unscoped `open`, `update_flags(_many)`, `move_to` and `copy_to`, which this server must not make for a message
+    /// of the selected folder.
+    pub scoped: AtomicUsize,
+    pub unscoped: AtomicUsize,
     pub opens: AtomicUsize,
     pub lists: AtomicUsize,
     pub updates: AtomicUsize,
@@ -495,6 +500,8 @@ impl Spy {
             on_list: Mutex::new(None),
             on_copy: Mutex::new(None),
             on_move: Mutex::new(None),
+            scoped: AtomicUsize::new(0),
+            unscoped: AtomicUsize::new(0),
             opens: AtomicUsize::new(0),
             lists: AtomicUsize::new(0),
             updates: AtomicUsize::new(0),
@@ -564,12 +571,94 @@ impl MailStore for Spy {
         account: &Account,
         id: MessageId,
     ) -> Result<Box<dyn std::io::Read + Send>, StoreError> {
+        self.unscoped.fetch_add(1, Ordering::SeqCst);
         let nth = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
         let hook = self.on_open.lock().unwrap().clone();
         if let Some(hook) = hook {
             hook(nth);
         }
         self.inner.open(account, id)
+    }
+
+    fn open_in(
+        &self,
+        account: &Account,
+        folder: &Folder,
+        id: MessageId,
+    ) -> Result<Box<dyn std::io::Read + Send>, StoreError> {
+        let nth = self.opens.fetch_add(1, Ordering::SeqCst) + 1;
+        self.scoped.fetch_add(1, Ordering::SeqCst);
+        let hook = self.on_open.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(nth);
+        }
+        self.inner.open_in(account, folder, id)
+    }
+
+    fn update_flags_in(
+        &self,
+        account: &Account,
+        folder: &Folder,
+        id: MessageId,
+        add: Flags,
+        remove: Flags,
+    ) -> Result<Flags, StoreError> {
+        let nth = self.updates.fetch_add(1, Ordering::SeqCst) + 1;
+        self.scoped.fetch_add(1, Ordering::SeqCst);
+        let hook = self.on_update.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(nth);
+        }
+        self.inner.update_flags_in(account, folder, id, add, remove)
+    }
+
+    fn update_flags_many_in(
+        &self,
+        account: &Account,
+        folder: &Folder,
+        changes: &[(MessageId, Flags, Flags)],
+    ) -> Result<Vec<Result<Flags, StoreError>>, StoreError> {
+        let nth = self.batches.fetch_add(1, Ordering::SeqCst) + 1;
+        self.batch_changes
+            .fetch_add(changes.len(), Ordering::SeqCst);
+        self.scoped.fetch_add(1, Ordering::SeqCst);
+        let hook = self.on_batch.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(nth);
+        }
+        self.inner.update_flags_many_in(account, folder, changes)
+    }
+
+    fn move_to_from(
+        &self,
+        account: &Account,
+        from: &Folder,
+        id: MessageId,
+        to: &Folder,
+    ) -> Result<u32, StoreError> {
+        tick(&self.moves, &self.fail_move)?;
+        self.scoped.fetch_add(1, Ordering::SeqCst);
+        let hook = self.on_move.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(self.moves.load(Ordering::SeqCst));
+        }
+        self.inner.move_to_from(account, from, id, to)
+    }
+
+    fn copy_to_from(
+        &self,
+        account: &Account,
+        from: &Folder,
+        id: MessageId,
+        to: &Folder,
+    ) -> Result<MessageId, StoreError> {
+        tick(&self.copies, &self.fail_copy)?;
+        self.scoped.fetch_add(1, Ordering::SeqCst);
+        let hook = self.on_copy.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(self.copies.load(Ordering::SeqCst));
+        }
+        self.inner.copy_to_from(account, from, id, to)
     }
 
     fn update_flags(
@@ -579,6 +668,7 @@ impl MailStore for Spy {
         add: Flags,
         remove: Flags,
     ) -> Result<Flags, StoreError> {
+        self.unscoped.fetch_add(1, Ordering::SeqCst);
         let nth = self.updates.fetch_add(1, Ordering::SeqCst) + 1;
         let hook = self.on_update.lock().unwrap().clone();
         if let Some(hook) = hook {
@@ -592,6 +682,7 @@ impl MailStore for Spy {
         account: &Account,
         changes: &[(MessageId, Flags, Flags)],
     ) -> Result<Vec<Result<Flags, StoreError>>, StoreError> {
+        self.unscoped.fetch_add(1, Ordering::SeqCst);
         let nth = self.batches.fetch_add(1, Ordering::SeqCst) + 1;
         self.batch_changes
             .fetch_add(changes.len(), Ordering::SeqCst);
@@ -609,6 +700,7 @@ impl MailStore for Spy {
         id: MessageId,
         folder: &Folder,
     ) -> Result<u32, StoreError> {
+        self.unscoped.fetch_add(1, Ordering::SeqCst);
         tick(&self.moves, &self.fail_move)?;
         let hook = self.on_move.lock().unwrap().clone();
         if let Some(hook) = hook {
@@ -623,6 +715,7 @@ impl MailStore for Spy {
         id: MessageId,
         folder: &Folder,
     ) -> Result<MessageId, StoreError> {
+        self.unscoped.fetch_add(1, Ordering::SeqCst);
         tick(&self.copies, &self.fail_copy)?;
         let hook = self.on_copy.lock().unwrap().clone();
         if let Some(hook) = hook {
@@ -726,4 +819,98 @@ pub fn wait_for_bye(peer: &mut Peer) -> String {
         peer.fill(Duration::from_millis(200));
     }
     peer.text()
+}
+
+/// The delivery store with the calls it had before the folder-scoped ones: `open_in`, `update_flags_in`,
+/// `update_flags_many_in`, `move_to_from` and `copy_to_from` are left to the trait's defaults, which refuse.
+pub struct Bare(pub DirMailStore);
+
+impl MailStore for Bare {
+    fn folders(&self, account: &Account) -> Result<Vec<Folder>, StoreError> {
+        self.0.folders(account)
+    }
+
+    fn create_folder(&self, account: &Account, folder: &Folder) -> Result<(), StoreError> {
+        self.0.create_folder(account, folder)
+    }
+
+    fn remove_folder(&self, account: &Account, folder: &Folder) -> Result<(), StoreError> {
+        self.0.remove_folder(account, folder)
+    }
+
+    fn list(&self, account: &Account, folder: &Folder) -> Result<Listing, StoreError> {
+        self.0.list(account, folder)
+    }
+
+    fn open(
+        &self,
+        account: &Account,
+        id: MessageId,
+    ) -> Result<Box<dyn std::io::Read + Send>, StoreError> {
+        self.0.open(account, id)
+    }
+
+    fn update_flags(
+        &self,
+        account: &Account,
+        id: MessageId,
+        add: Flags,
+        remove: Flags,
+    ) -> Result<Flags, StoreError> {
+        self.0.update_flags(account, id, add, remove)
+    }
+
+    fn update_flags_many(
+        &self,
+        account: &Account,
+        changes: &[(MessageId, Flags, Flags)],
+    ) -> Result<Vec<Result<Flags, StoreError>>, StoreError> {
+        self.0.update_flags_many(account, changes)
+    }
+
+    fn move_to(
+        &self,
+        account: &Account,
+        id: MessageId,
+        folder: &Folder,
+    ) -> Result<u32, StoreError> {
+        self.0.move_to(account, id, folder)
+    }
+
+    fn copy_to(
+        &self,
+        account: &Account,
+        id: MessageId,
+        folder: &Folder,
+    ) -> Result<MessageId, StoreError> {
+        self.0.copy_to(account, id, folder)
+    }
+
+    fn append(
+        &self,
+        account: &Account,
+        folder: &Folder,
+        flags: Flags,
+        data: &mut dyn std::io::Read,
+        max: usize,
+    ) -> Result<MessageId, StoreError> {
+        self.0.append(account, folder, flags, data, max)
+    }
+
+    fn remove(&self, account: &Account, id: MessageId) -> Result<(), StoreError> {
+        self.0.remove(account, id)
+    }
+
+    fn expunge(
+        &self,
+        account: &Account,
+        folder: &Folder,
+        only: Option<&[MessageId]>,
+    ) -> Result<Vec<MessageId>, StoreError> {
+        self.0.expunge(account, folder, only)
+    }
+
+    fn lock_maildrop(&self, account: &Account) -> Result<Box<dyn Maildrop>, StoreError> {
+        self.0.lock_maildrop(account)
+    }
 }

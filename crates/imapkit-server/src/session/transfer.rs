@@ -3,6 +3,10 @@
 //! What a command leaves behind is the store's to keep whole: `APPEND` is one call that writes aside and publishes
 //! at the end, `COPY` is one call for each message and is undone if a later one fails, and `MOVE` is one call for
 //! each message that is either done or not (RFC 9051 section 6.4.8 allows a `MOVE` to stop part way).
+//!
+//! Every call that names a message names the selected folder too (`copy_to_from`, `move_to_from`): the session's view
+//! of the folder may be old, and a message another session has taken out of it is not this command's to touch. The
+//! store checks under its lock, and answers [`StoreError::NoSuchMessage`] for it.
 
 use std::collections::HashMap;
 
@@ -204,30 +208,52 @@ impl Connection<'_> {
         dest: &Folder,
         wanted: &[(usize, Entry)],
     ) -> io::Result<Next> {
+        let from = self.selected_folder()?;
         let (mut sources, mut made) = (Vec::new(), Vec::new());
+        // Messages of the view that are no longer in the folder.
+        let mut gone = 0usize;
         for (_, entry) in wanted {
             if let Some(next) = self.interrupted() {
                 // The connection is going: no copy is left behind.
                 self.undo(account, &made);
                 return Ok(next);
             }
-            match self.shared.store.copy_to(account, entry.id, dest) {
+            match self
+                .shared
+                .store
+                .copy_to_from(account, &from, entry.id, dest)
+            {
                 Ok(copy) => {
                     sources.push(entry.uid);
                     made.push(copy);
                 }
-                // Removed by another session since the client last heard: there is nothing to copy.
-                Err(StoreError::NoSuchMessage) => {}
+                // Removed, or moved to another folder, by another session since the client last heard: there is
+                // nothing in this folder to copy.
+                Err(StoreError::NoSuchMessage) => gone += 1,
+                // Either folder: the one the session holds, or the destination, which was there a moment ago.
+                Err(StoreError::NoSuchFolder) if self.selected_gone(account) => {
+                    self.undo(account, &made);
+                    return Ok(self.gone());
+                }
                 Err(e) => {
                     let left = self.undo(account, &made);
                     return self.transfer_failed(e, left);
                 }
             }
         }
-        let copied = self.uid_of(account, dest, &made);
-        if self.selected.as_ref().is_some_and(|s| s.folder == *dest) && self.sync()? == Next::Close
-        {
+        let copied = if made.is_empty() {
+            None
+        } else {
+            self.uid_of(account, dest, &made)
+        };
+        // What is said of the messages that went is said before the answer: RFC 2180 section 4.4 lets `COPY` carry
+        // the `EXPUNGE`s, and the numbers they have are those of the view the command was given.
+        let into_selected = self.selected.as_ref().is_some_and(|s| s.folder == *dest);
+        if (into_selected || gone > 0) && self.sync()? == Next::Close {
             return Ok(Next::Close);
+        }
+        if gone > 0 && made.is_empty() {
+            return self.expunge_issued(Status::No, "the messages are no longer in the mailbox");
         }
         // Each source UID with the UID of its copy, for those copies that are listed.
         let pairs: Vec<(u32, u32)> = copied
@@ -255,10 +281,14 @@ impl Connection<'_> {
         dest: &Folder,
         wanted: &[(usize, Entry)],
     ) -> io::Result<Next> {
-        let same = self.selected.as_ref().is_some_and(|s| s.folder == *dest);
+        let from = self.selected_folder()?;
+        let same = from == *dest;
         let mut moved: Vec<(usize, Entry, Placed)> = Vec::new();
         let mut failure = None;
         let mut interrupted = None;
+        // Messages of the view that are no longer in the folder, and whether the folder itself is.
+        let mut missing = 0usize;
+        let mut lost = false;
         for &(index, entry) in wanted {
             // Not told yet: what was moved is said first, and the `BYE` after it.
             match self.stopping() {
@@ -273,13 +303,18 @@ impl Connection<'_> {
             } else {
                 self.shared
                     .store
-                    .move_to(account, entry.id, dest)
+                    .move_to_from(account, &from, entry.id, dest)
                     .map(Placed::Uid)
             };
             match result {
                 Ok(placed) => moved.push((index, entry, placed)),
-                // Removed by another session since the client last heard.
-                Err(StoreError::NoSuchMessage) => {}
+                // Removed, or moved to another folder, by another session since the client last heard.
+                Err(StoreError::NoSuchMessage) => missing += 1,
+                // Either folder: the one the session holds, or the destination, which was there a moment ago.
+                Err(StoreError::NoSuchFolder) if self.selected_gone(account) => {
+                    lost = true;
+                    break;
+                }
                 Err(e) => {
                     failure = Some(e);
                     break;
@@ -324,32 +359,84 @@ impl Connection<'_> {
             // The client knows what moved, and why the link ends.
             return Ok(self.say_bye(stop));
         }
-        if same && self.sync()? == Next::Close {
+        if lost {
+            // What moved is told above; a folder that is gone ends the session.
+            return Ok(self.gone());
+        }
+        // RFC 9051 section 6.4.8: a `MOVE` may carry `EXPUNGE`s that are not its own.
+        if (same || missing > 0) && self.sync()? == Next::Close {
             return Ok(Next::Close);
         }
         match failure {
             Some(e) => self.transfer_failed(e, 0),
+            None if missing > 0 && moved.is_empty() => {
+                self.expunge_issued(Status::No, "the messages are no longer in the mailbox")
+            }
             None => self.ok("MOVE completed"),
         }
     }
 
-    /// Move a message into the folder it is in: a copy at the end, and the original removed. A copy that cannot be
-    /// followed by the removal is removed, so that no message is in the folder twice.
+    /// Whether the folder the session has selected is gone, or is a new one under the old name: what a store means
+    /// by [`StoreError::NoSuchFolder`] for a call that names two folders.
+    fn selected_gone(&self, account: &Account) -> bool {
+        let Some(selected) = self.selected.as_ref() else {
+            return true;
+        };
+        match self.shared.store.list(account, &selected.folder) {
+            Ok(listing) => listing.uid_validity != selected.uid_validity,
+            Err(StoreError::NoSuchFolder) => true,
+            Err(_) => false,
+        }
+    }
+
+    /// Move a message into the folder it is in: a copy at the end, and the original removed.
+    ///
+    /// The store has no removal that names a folder, and `remove` follows an identifier into whatever folder the
+    /// message is in by then, which is another session's to have put it in. The original is removed the way that
+    /// only touches this folder: it is marked `\Deleted` and [`expunge`](mxkit_host::MailStore::expunge) is asked for
+    /// that one identifier, which removes it only if it is still in the folder, and still marked, under the store's
+    /// lock. A copy that cannot be followed by the removal is removed again, by the identifier the copy was given,
+    /// and the mark this command made is taken off.
     fn move_within(
         &self,
         account: &Account,
-        dest: &Folder,
+        folder: &Folder,
         entry: &Entry,
     ) -> Result<Placed, StoreError> {
         let store = &self.shared.store;
-        let copy = store.copy_to(account, entry.id, dest)?;
-        match store.remove(account, entry.id) {
-            Ok(()) => Ok(Placed::Copy(copy)),
-            Err(e) => {
-                // The original is still there: the copy must not stay beside it.
-                let _ = store.remove(account, copy);
-                Err(e)
+        // What the original has now, and whether it is in this folder at all; nothing is changed, or made, if not.
+        let before = store.update_flags_in(account, folder, entry.id, Flags::NONE, Flags::NONE)?;
+        let copy = store.copy_to_from(account, folder, entry.id, folder)?;
+        // Undo what this command made: the copy, and the mark if it was this command's.
+        let unmark = || {
+            if !before.contains(Flags::DELETED) {
+                // The only call by identifier alone that this command makes besides the removal of its own copy:
+                // the mark is its own, wherever the message is now.
+                let _ = store.update_flags(account, entry.id, Flags::NONE, Flags::DELETED);
             }
+        };
+        let undo = |error: StoreError| {
+            let _ = store.remove(account, copy);
+            unmark();
+            error
+        };
+        if let Err(e) =
+            store.update_flags_in(account, folder, entry.id, Flags::DELETED, Flags::NONE)
+        {
+            // Nothing was marked.
+            let _ = store.remove(account, copy);
+            return Err(e);
+        }
+        match store.expunge(account, folder, Some(&[entry.id])) {
+            Ok(removed) if removed.contains(&entry.id) => Ok(Placed::Copy(copy)),
+            // Somebody cleared the mark: the original is there still, and nothing was moved.
+            Ok(_) => {
+                match store.update_flags_in(account, folder, entry.id, Flags::NONE, Flags::NONE) {
+                    Ok(_) => Err(undo(StoreError::Locked)),
+                    Err(e) => Err(undo(e)),
+                }
+            }
+            Err(e) => Err(undo(e)),
         }
     }
 }
