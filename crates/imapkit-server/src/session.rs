@@ -231,6 +231,15 @@ impl std::fmt::Debug for PlainSignIn {
     }
 }
 
+/// What the log says of a store that failed. An I/O failure already says that the store failed, as its text does for
+/// the kind of error; any other error is named.
+fn store_failure(error: StoreError) -> String {
+    match error {
+        StoreError::Io(_) => error.to_string(),
+        other => format!("the mail store failed: {other}"),
+    }
+}
+
 fn code(name: &str) -> Code {
     Code::Other {
         name: name.into(),
@@ -495,10 +504,7 @@ impl Connection<'_> {
                 self.no("SERVERBUG", "cannot open the mailbox")
             }
             other => {
-                log::limited(
-                    log::Kind::Store,
-                    format_args!("the mail store failed: {other}"),
-                );
+                log::limited(log::Kind::Store, format_args!("{}", store_failure(other)));
                 self.no("UNAVAILABLE", "cannot read the mailbox now")
             }
         }
@@ -1491,6 +1497,23 @@ fn account_of(name: &str) -> Option<Account> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_log_says_once_that_the_store_failed() {
+        use super::{StoreError, store_failure};
+        for error in [
+            StoreError::Io(std::io::ErrorKind::Other),
+            StoreError::Locked,
+            StoreError::Exhausted,
+        ] {
+            let text = store_failure(error);
+            assert_eq!(text.matches("the mail store failed").count(), 1, "{text}");
+        }
+        assert_eq!(
+            store_failure(StoreError::Io(std::io::ErrorKind::NotFound)),
+            "the mail store failed: entity not found"
+        );
+    }
+
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::thread;

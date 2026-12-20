@@ -118,6 +118,12 @@ fn folders_are_made_listed_selected_and_removed() {
             .contains("NO [NONEXISTENT]")
     );
     assert!(peer.run("STATUS Sent (BOGUS)").contains(" BAD "));
+    // `status-att-list` is not empty (RFC 9051 section 9), and nothing is answered for it.
+    let reply = peer.run("STATUS INBOX ()");
+    assert!(
+        reply.contains(" BAD ") && !reply.contains("* STATUS"),
+        "{reply}"
+    );
     put(&store, "Sent", Flags::SEEN, &mail("sent", "b"));
     put(&store, "Sent", Flags::NONE, &mail("sent2", "c"));
     let selected = peer.ok("SELECT Sent");

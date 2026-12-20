@@ -10,7 +10,7 @@ in `crates/imapkit/tests/roadmap_stubs.rs`. `roadmap_rows.rs` checks the two aga
 | M2 | Everyday mail against rev1 and rev2 servers | 16 | 0 |
 | M3 | Extensions | 10 | 0 |
 | M4 | Server side | 6 | 0 |
-| M5 | A server host: `imapkit-server` | 109 | 0 |
+| M5 | A server host: `imapkit-server` | 111 | 0 |
 
 ## Order across the mail family
 
@@ -247,6 +247,8 @@ from `mxkit_host::MailStore` (the store smtpkit delivers into). Every folder of 
 | [ok] | `imap.host.literal-budget-counter`: the shared counter never admits past its limit under concurrency, refuses an overflowing length and never goes below nothing. | RFC 7888 §4 | `crates/imapkit-server/src/budget.rs::many_threads_never_hold_more_than_the_limit` |
 | [ok] | `imap.server.command-literal`: `Limits::command_literal` bounds a literal of every command but an APPEND's message (the mailbox name of an APPEND included) and the octets of such literals in one command. | RFC 7888 §4 | `crates/imapkit/tests/server.rs::a_literal_of_a_command_other_than_append_has_the_small_limit` |
 | [ok] | `imap.server.literal-gate`: a `LiteralGate` is asked before the continuation request of a synchronizing literal; a refusal is `NO [LIMIT]` with nothing read, and what was admitted is given back at completion, at a refused command, at BYE and when the server is dropped. | RFC 9051 §4.3 | `crates/imapkit/tests/server.rs::a_gate_refuses_a_literal_before_the_continuation_and_gets_it_back` |
+| [ok] | `imap.host.status-empty`: STATUS with no item is BAD and answers nothing (status-att-list has at least one item). | RFC 9051 §9 | `crates/imapkit-server/tests/folders.rs::folders_are_made_listed_selected_and_removed` |
+| [ok] | `imap.host.log-store-once`: the log line for a failed store says so once, whatever the error. | AGENTS.md invariant 7 | `crates/imapkit-server/src/session.rs::the_log_says_once_that_the_store_failed` |
 
 ## Open owner decisions
 

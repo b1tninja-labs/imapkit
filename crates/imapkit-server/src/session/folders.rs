@@ -151,6 +151,10 @@ impl Connection<'_> {
         let (Some(Value::List(items)), 2) = (args.get(1), args.len()) else {
             return self.bad("mailbox name and items expected");
         };
+        // RFC 9051 section 9: `status-att-list` has at least one item.
+        if items.is_empty() {
+            return self.bad("status items expected");
+        }
         let folder = match self.named(args.first(), "NONEXISTENT", "no such mailbox")? {
             Ok(folder) => folder,
             Err(next) => return Ok(next),
