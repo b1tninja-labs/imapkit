@@ -9,12 +9,12 @@ version = "0.1.0"
 [[package]]
 name = "cryptokit"
 version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "205376fa61e9ffa0d7efa4720f45e0613192733aff098e3afe26f741f631819e"
 
 [[package]]
 name = "cryptokit"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "205376fa61e9ffa0d7efa4720f45e0613192733aff098e3afe26f741f631819e"
+version = "0.2.0"
 
 [[package]]
 name = "imapkit"
@@ -45,7 +45,7 @@ version = "0.1.0"
 name = "mxkit-host"
 version = "0.1.0"
 dependencies = [
- "cryptokit 0.1.0",
+ "cryptokit 0.2.0",
  "mxkit-core",
  "mxkit-sasl",
 ]
@@ -61,13 +61,13 @@ dependencies = [
 name = "mxkit-sasl"
 version = "0.1.0"
 dependencies = [
- "cryptokit 0.1.0",
+ "cryptokit 0.2.0",
  "mxkit-core",
 ]
 
 [[package]]
 name = "pemkit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "berkit",
 ]
@@ -76,7 +76,7 @@ dependencies = [
 name = "tlskit"
 version = "0.2.0"
 dependencies = [
- "cryptokit 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "cryptokit 0.1.0",
  "x509kit",
 ]
 
@@ -98,7 +98,7 @@ dependencies = [
 
 [[package]]
 name = "x509kit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "berkit",
 ]
